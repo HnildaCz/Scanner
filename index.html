@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f2937">
+<meta name="robots" content="noindex, nofollow">
+<title>Sklad</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="loadbar" class="loadbar" hidden></div>
+
+<main id="app">
+  <!-- Nastavení spojení (první spuštění) -->
+  <section id="view-setup" class="view" hidden></section>
+
+  <!-- Skener -->
+  <section id="view-scan" class="view" hidden>
+    <div class="cam">
+      <video id="video" playsinline muted autoplay></video>
+      <div class="frame"></div>
+      <div id="cam-msg" class="cam-msg" hidden></div>
+    </div>
+    <div class="scan-controls">
+      <div class="seg" id="mode-seg">
+        <button data-delta="1" class="on">Příjem +1</button>
+        <button data-delta="-1">Výdej −1</button>
+      </div>
+      <form id="manual-form" class="manual">
+        <input id="manual-code" inputmode="numeric" autocomplete="off" placeholder="Kód ručně">
+        <button type="submit">OK</button>
+      </form>
+      <button id="btn-pick" class="secondary wide">Vybrat ze seznamu (bez kódu)</button>
+      <button id="btn-nocode" class="ghost wide">Založit nové zboží bez čárového kódu</button>
+    </div>
+  </section>
+
+  <!-- Přehled -->
+  <section id="view-list" class="view" hidden>
+    <header class="list-head">
+      <div class="totals" id="totals"></div>
+      <input id="search" type="search" placeholder="Hledat typ, barvu, velikost, kód…">
+      <div class="row">
+        <select id="filter-type"><option value="">Všechny typy</option></select>
+        <button id="btn-refresh" class="icon" title="Obnovit">⟳</button>
+        <button id="btn-export" class="secondary">Export do Sheetu</button>
+      </div>
+    </header>
+    <div id="list"></div>
+  </section>
+
+  <!-- Nastavení -->
+  <section id="view-settings" class="view" hidden></section>
+</main>
+
+<nav id="nav" class="nav" hidden>
+  <button data-view="scan" class="on"><span>📷</span>Sken</button>
+  <button data-view="list"><span>📦</span>Přehled</button>
+  <button data-view="settings"><span>⚙️</span>Nastavení</button>
+</nav>
+
+<div id="toast" class="toast" hidden></div>
+<div id="sheets"></div>
+
+<script src="zxing.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
