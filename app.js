@@ -21,21 +21,39 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 
+const CZ = new Intl.Collator('cs');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+const crateLabel = (n) => 'H' + n;
+
 /* ---------------- konfigurace a stav ---------------- */
 
 const LS_CFG = 'sklad_cfg';
 const LS_STATE = 'sklad_state';
+const LS_CRATE = 'sklad_last_crate';
 const lsGet = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* plné úložiště */ } };
 
+function normState(st) {
+  st = st || {};
+  return {
+    items: (st.items || []).map((it) => Object.assign({ mat: '', note: '', crates: {} }, it)),
+    types: (st.types || []).map((t) => (typeof t === 'string' ? t : t && t.typ)).filter(Boolean),
+    sizes: st.sizes || [],
+    mats: st.mats || [],
+    maxCrate: st.maxCrate || 32
+  };
+}
+
 let cfg = lsGet(LS_CFG);
-let S = lsGet(LS_STATE) || { items: [], types: [], sizes: [] };
+let S = normState(lsGet(LS_STATE));
 let view = 'scan';
 let mode = 1;                 // +1 příjem, -1 výdej
 let busy = 0;                 // běžící požadavky
 let overlays = 0;             // otevřené bottom sheety
 let paused = false;           // skener pozastaven (zpracování kódu)
 let lastCode = '', lastCodeAt = 0;
+let lastLoad = 0;
 const thumbs = {};            // ean -> dataURL čerstvě pořízené fotky (jen v paměti)
 
 function parseHashCfg() {
@@ -50,7 +68,10 @@ function parseHashCfg() {
 }
 
 function persist() {
-  lsSet(LS_STATE, { items: S.items.map(({ _thumb, ...r }) => r), types: S.types, sizes: S.sizes });
+  lsSet(LS_STATE, {
+    items: S.items.map(({ _hay, ...r }) => r),
+    types: S.types, sizes: S.sizes, mats: S.mats, maxCrate: S.maxCrate
+  });
 }
 
 /* ---------------- API ---------------- */
@@ -101,7 +122,8 @@ function handleError(e) {
 async function loadState(silent) {
   try {
     const r = await api('state');
-    S = r.state;
+    S = normState(r.state);
+    lastLoad = Date.now();
     persist();
     renderList();
     return true;
@@ -110,6 +132,11 @@ async function loadState(silent) {
     else toast('Aktuální data se nepodařilo načíst, zobrazuji uložená.', true);
     return false;
   }
+}
+
+// tichá obnova dat (např. když mezitím zakládal zboží druhý telefon)
+function refreshIfStale() {
+  if (cfg && cfg.pin && Date.now() - lastLoad > 30000 && busy === 0) loadState(true);
 }
 
 /* ---------------- pomocné funkce ---------------- */
@@ -125,7 +152,6 @@ function toast(msg, isErr) {
 }
 
 function thumbUrl(it, size) {
-  if (it._thumb) return it._thumb;
   if (thumbs[it.ean]) return thumbs[it.ean];
   if (it.foto) return 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(it.foto) + '&sz=w' + (size || 240);
   return '';
@@ -135,7 +161,7 @@ function thumbEl(it, size) {
   const url = thumbUrl(it, size);
   const box = h('div', { class: 'thumb' });
   if (url) {
-    const img = h('img', { src: url, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' });
+    const img = h('img', { src: url, alt: '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
     img.addEventListener('error', () => { img.remove(); box.textContent = '🖼️'; });
     box.append(img);
   } else {
@@ -145,13 +171,16 @@ function thumbEl(it, size) {
 }
 
 const itemName = (it) => it.typ + ' · ' + it.barva;
+const cratesOf = (it) => Object.keys(it.crates || {}).map(Number).filter((c) => it.crates[c] > 0).sort((a, b) => a - b);
+const cratesSum = (it) => cratesOf(it).reduce((a, c) => a + it.crates[c], 0);
+const cratesText = (it) => cratesOf(it).map((c) => crateLabel(c) + '×' + it.crates[c]).join(' ');
+const subText = (it) => [it.mat, cratesText(it), it.ean].filter(Boolean).join(' · ');
 
 function upsertItem(it) {
   const i = S.items.findIndex((x) => x.ean === it.ean);
-  const merged = Object.assign({}, i >= 0 ? S.items[i] : {}, it);
+  const merged = Object.assign({ mat: '', note: '', crates: {} }, i >= 0 ? S.items[i] : {}, it);
+  merged._hay = undefined;
   if (i >= 0) S.items[i] = merged; else S.items.push(merged);
-  // info je společné pro celý typ
-  S.items.forEach((x) => { if (x.typ === merged.typ && merged.info !== undefined) x.info = merged.info; });
   persist();
   renderList();
   return merged;
@@ -167,14 +196,16 @@ function sizeIdx(v) { const i = S.sizes.indexOf(v); return i < 0 ? 999 : i; }
 
 function sortedItems(list) {
   return list.slice().sort((a, b) =>
-    a.typ.localeCompare(b.typ, 'cs') || a.barva.localeCompare(b.barva, 'cs') || sizeIdx(a.velikost) - sizeIdx(b.velikost) || a.ean.localeCompare(b.ean));
+    CZ.compare(a.typ, b.typ) || CZ.compare(a.barva, b.barva) || sizeIdx(a.velikost) - sizeIdx(b.velikost) || (a.ean < b.ean ? -1 : a.ean > b.ean ? 1 : 0));
 }
 
-function matches(it, q) {
-  if (!q) return true;
-  const hay = [it.typ, it.barva, it.velikost, it.ean].join(' ').toLowerCase();
-  return q.toLowerCase().split(/\s+/).filter(Boolean).every((w) => hay.includes(w));
+function matches(it, words) {
+  if (!words.length) return true;
+  if (!it._hay) it._hay = [it.typ, it.mat, it.barva, it.velikost, it.ean, it.note, cratesOf(it).map(crateLabel).join(' ')].join(' ').toLowerCase();
+  for (let i = 0; i < words.length; i++) if (!it._hay.includes(words[i])) return false;
+  return true;
 }
+const queryWords = (q) => String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
 
 /* ---------------- bottom sheets ---------------- */
 
@@ -203,8 +234,10 @@ function openSheet(content, opts) {
 
 /* ---------------- skener ---------------- */
 
-let stream = null, detector = null, zxingReader = null, loopTimer = null, camStarting = false;
+let stream = null, track = null, detector = null, zxReader = null, loopRun = 0, camStarting = false, torchOn = false;
+let engine = '';
 const WANTED = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf'];
+const roiCanvas = document.createElement('canvas');
 
 function camMsg(text) {
   const m = $('#cam-msg');
@@ -220,8 +253,51 @@ function kickScanner() {
   if (scannerShouldRun()) startCamera(); else stopCamera();
 }
 
+// Čte se jen oblast uvnitř rámečku na obrazovce (méně pixelů = rychlejší, a nečtou se sousední štítky v bedně).
+// Rámeček: .frame { inset: 22% 10% } uvnitř boxu s object-fit: cover.
+function roiRect(video) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const box = video.parentElement;
+  const A = box.clientWidth / box.clientHeight, V = vw / vh;
+  let fw = 1, fh = 1;
+  if (V > A) fw = A / V; else fh = V / A;
+  return {
+    x: vw * (1 - fw) / 2 + 0.10 * fw * vw,
+    y: vh * (1 - fh) / 2 + 0.22 * fh * vh,
+    w: 0.80 * fw * vw,
+    hh: 0.56 * fh * vh
+  };
+}
+
+function grabRoi(video) {
+  const r = roiRect(video);
+  const sc = Math.min(1, 960 / r.w);
+  roiCanvas.width = Math.max(1, Math.round(r.w * sc));
+  roiCanvas.height = Math.max(1, Math.round(r.hh * sc));
+  const ctx = roiCanvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(video, r.x, r.y, r.w, r.hh, 0, 0, roiCanvas.width, roiCanvas.height);
+  return roiCanvas;
+}
+
+function initZx() {
+  if (!window.ZXing) throw new Error('Skener kódů není v tomto prohlížeči k dispozici. Použij zadání kódu ručně.');
+  const hints = new Map();
+  const F = ZXing.BarcodeFormat;
+  hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128, F.CODE_39]);
+  zxReader = new ZXing.MultiFormatReader();
+  zxReader.setHints(hints);
+  engine = 'zxing';
+}
+
+function zxDecode(canvas) {
+  try {
+    const bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.HTMLCanvasElementLuminanceSource(canvas)));
+    return zxReader.decodeWithState(bmp).getText();
+  } catch (e) { return null; }
+}
+
 async function startCamera() {
-  if (stream || zxingReader || camStarting) { paused = false; return; }
+  if (stream || camStarting) { paused = false; return; }
   camStarting = true;
   paused = false;
   camMsg('');
@@ -229,42 +305,44 @@ async function startCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error('Prohlížeč nepodporuje kameru (je potřeba HTTPS).');
     }
-    const video = $('#video');
     if ('BarcodeDetector' in window) {
-      let formats = WANTED;
       try {
         const sup = await BarcodeDetector.getSupportedFormats();
-        formats = WANTED.filter((f) => sup.includes(f));
-      } catch (e) { /* necháme výchozí */ }
-      if (formats.length) detector = new BarcodeDetector({ formats });
+        const formats = WANTED.filter((f) => sup.includes(f));
+        if (formats.length) { detector = new BarcodeDetector({ formats }); engine = 'builtin'; }
+      } catch (e) { /* použije se záložní čtečka */ }
     }
-    if (detector) {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
-      });
-      video.srcObject = stream;
-      await video.play().catch(() => {});
-      detectLoop();
-    } else if (window.ZXing) {
-      const hints = new Map();
-      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
-        ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A,
-        ZXing.BarcodeFormat.UPC_E, ZXing.BarcodeFormat.CODE_128, ZXing.BarcodeFormat.CODE_39]);
-      zxingReader = new ZXing.BrowserMultiFormatReader(hints, 150);
-      zxingReader.decodeFromConstraints(
-        { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
-        video,
-        (result) => { if (result) onCode(result.getText()); }
-      ).catch((e) => { zxingReader = null; camMsg(cameraErrorText(e)); });
-    } else {
-      throw new Error('Skener kódů není v tomto prohlížeči k dispozici. Použij zadání kódu ručně.');
-    }
+    if (!detector) initZx();
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }, audio: false
+    });
+    track = stream.getVideoTracks()[0] || null;
+    const video = $('#video');
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    tuneTrack();
+    scanLoop(++loopRun);
   } catch (e) {
     stopCamera();
     camMsg(cameraErrorText(e));
   } finally {
     camStarting = false;
   }
+}
+
+// plynulé automatické ostření a případně baterka
+function tuneTrack() {
+  const torchBtn = $('#btn-torch');
+  torchBtn.hidden = true;
+  if (!track || !track.getCapabilities) return;
+  try {
+    const caps = track.getCapabilities();
+    if (caps.focusMode && caps.focusMode.includes('continuous')) {
+      track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+    }
+    torchBtn.hidden = !caps.torch;
+    torchBtn.classList.toggle('on', false);
+  } catch (e) { /* nepodporováno */ }
 }
 
 function cameraErrorText(e) {
@@ -275,29 +353,47 @@ function cameraErrorText(e) {
 }
 
 function stopCamera() {
-  clearTimeout(loopTimer);
-  loopTimer = null;
+  loopRun++;
   if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
-  if (zxingReader) { try { zxingReader.reset(); } catch (e) { /* nic */ } zxingReader = null; }
-  detector = null;
+  track = null; detector = null; zxReader = null; torchOn = false;
   const v = $('#video');
   if (v) v.srcObject = null;
+  const tb = $('#btn-torch');
+  if (tb) { tb.hidden = true; tb.classList.remove('on'); }
 }
 
-function detectLoop() {
-  if (!stream || !detector) return;
+function nextFrame(video) {
+  return new Promise((res) => {
+    let done = false;
+    const f = () => { if (!done) { done = true; res(); } };
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(f); else requestAnimationFrame(f);
+    setTimeout(f, 120); // pojistka, kdyby snímek nepřišel
+  });
+}
+
+async function scanLoop(id) {
   const video = $('#video');
-  const tick = async () => {
-    if (!stream || !detector) return;
-    if (!paused && video.readyState >= 2) {
-      try {
-        const codes = await detector.detect(video);
-        if (codes.length && !paused) onCode(codes[0].rawValue);
-      } catch (e) { /* snímek se nepovedl, zkusíme další */ }
+  while (id === loopRun && stream) {
+    if (paused || video.readyState < 2 || !video.videoWidth) { await sleep(80); continue; }
+    let code = null;
+    const canvas = grabRoi(video);
+    try {
+      if (detector) {
+        const r = await detector.detect(canvas);
+        if (r.length) code = r[0].rawValue;
+      } else {
+        code = zxDecode(canvas);
+      }
+    } catch (e) {
+      // vestavěná čtečka v tomto telefonu nefunguje -> záložní
+      if (detector && /NotSupported|not implemented|unavailable/i.test((e && e.name) + ' ' + (e && e.message))) {
+        detector = null;
+        try { initZx(); } catch (x) { camMsg(cameraErrorText(x)); return; }
+      }
     }
-    loopTimer = setTimeout(tick, 120);
-  };
-  tick();
+    if (code) onCode(code);
+    await nextFrame(video);
+  }
 }
 
 function onCode(raw) {
@@ -316,11 +412,20 @@ function onCode(raw) {
 async function handleCode(ean, delta) {
   paused = true;
   try {
-    const r = await api('scan', { ean, delta });
+    // zboží známe lokálně -> hned se zeptáme na bedýnku (bez čekání na server)
+    const local = S.items.find((x) => x.ean === ean);
+    let crate = 0;
+    if (local && !(delta === -1 && local.ks <= 0)) {
+      const c = await askCrate(local, delta);
+      paused = true;
+      if (c === null) { paused = false; return; }   // zrušeno
+      crate = c;
+    }
+    const r = await api('scan', { ean, delta, crate: crate || undefined });
     if (r.found) {
       const it = upsertItem(r.item);
-      if (r.blocked) showResult(it, delta, { blocked: true });
-      else showResult(it, delta, {});
+      if (crate) localStorage.setItem(LS_CRATE, String(crate));
+      showResult(it, delta, { blocked: !!r.blocked, crate });
       return;
     }
     if (delta === -1) {
@@ -328,11 +433,46 @@ async function handleCode(ean, delta) {
       paused = false;
       return;
     }
-    showUnknown(ean, r.similar || []);
+    showUnknown(ean, (r.similar || []).map((s) => Object.assign({ mat: '', note: '', crates: {} }, s)));
   } catch (e) {
     handleError(e);
     paused = false;
   }
+}
+
+// Výběr bedýnky H1–H32. Vrací číslo bedýnky, 0 = bez bedýnky, null = zrušeno.
+function askCrate(it, delta) {
+  return new Promise((resolve) => {
+    const out = delta === -1;
+    const used = cratesOf(it);
+    const unassigned = Math.max(0, it.ks - cratesSum(it));
+    const last = Number(localStorage.getItem(LS_CRATE)) || 0;
+    // výdej: nabízí se jen bedýnky, kde kus je (+ „bez bedýnky“, pokud je nezařazený kus)
+    if (out && !used.length) { resolve(0); return; }
+    if (out && used.length === 1 && unassigned === 0) { resolve(used[0]); return; } // jediná možnost
+
+    let done = false, sheet;
+    const finish = (v) => { if (done) return; done = true; sheet.close(false); resolve(v); };
+    const grid = h('div', { class: 'crate-grid' });
+    const nums = out ? used : Array.from({ length: S.maxCrate }, (_, i) => i + 1);
+    nums.forEach((c) => {
+      const n = it.crates[c] || 0;
+      grid.append(h('button', { class: 'crate' + (n ? ' has' : ''), onclick: () => finish(c) },
+        crateLabel(c), n ? h('small', null, '×' + n) : null));
+    });
+    const body = [
+      h('h2', null, (out ? 'Výdej −1' : 'Příjem +1') + ': která bedýnka?'),
+      h('div', { class: 'muted' }, itemName(it) + ' · vel. ' + it.velikost),
+      (last && (!out || it.crates[last] > 0))
+        ? h('button', { class: 'wide', style: 'margin:12px 0 4px;min-height:56px;font-size:20px', onclick: () => finish(last) }, 'Stejná jako minule: ' + crateLabel(last))
+        : null,
+      h('div', { style: 'margin:10px 0 6px', class: 'muted small' }, out ? 'Bedýnky, kde tento kus je:' : 'Vyber bedýnku:'),
+      grid,
+      (!out || unassigned > 0) ? h('button', { class: 'secondary wide', style: 'margin-top:10px', onclick: () => finish(0) }, 'Bez bedýnky') : null,
+      h('button', { class: 'ghost wide', onclick: () => finish(null) }, 'Zrušit')
+    ];
+    sheet = openSheet(body, { sticky: true, onClose: () => { if (!done) { done = true; resolve(null); } } });
+  });
 }
 
 function showResult(it, delta, o) {
@@ -341,6 +481,7 @@ function showResult(it, delta, o) {
   const ksEl = h('div', { class: 'ks' }, it.ks + ' ks');
   const deltaEl = h('div', { class: 'delta' + (out ? ' out' : '') }, o.blocked ? 'beze změny' : (out ? '−1 vydáno' : '+1 přijato'));
   const msg = h('div');
+  const crateLine = o.crate && !o.blocked ? h('div', { class: 'muted small' }, crateLabel(o.crate) + ': ' + (it.crates[o.crate] || 0) + ' ks v bedýnce') : null;
   let timer = null;
   let sheet;
   const stopTimer = () => { clearTimeout(timer); timerBar.classList.remove('run'); };
@@ -349,9 +490,11 @@ function showResult(it, delta, o) {
       thumbEl(it, 160),
       h('div', { class: 'main' },
         h('div', { class: 'name' }, itemName(it)),
-        h('div', { class: 'muted' }, 'vel. ' + it.velikost),
-        h('div', { class: 'muted small' }, it.ean)),
+        h('div', { class: 'muted' }, 'vel. ' + it.velikost + (it.mat ? ' · ' + it.mat : '')),
+        h('div', { class: 'muted small' }, it.ean),
+        crateLine),
       h('div', null, ksEl, deltaEl)),
+    it.note ? h('div', { class: 'warnbox' }, 'Poznámka: ' + it.note) : null,
     o.blocked ? h('div', { class: 'errbox' }, 'Stav je už 0 ks, nelze odečíst.') : null,
     msg,
     h('div', { class: 'timer' }, timerBar),
@@ -362,7 +505,7 @@ function showResult(it, delta, o) {
           stopTimer();
           const b = ev.currentTarget; b.disabled = true;
           try {
-            const r = await api('scan', { ean: it.ean, delta: -delta });
+            const r = await api('scan', { ean: it.ean, delta: -delta, crate: o.crate || undefined });
             const u = upsertItem(r.item);
             ksEl.textContent = u.ks + ' ks';
             deltaEl.textContent = 'vráceno zpět';
@@ -374,7 +517,8 @@ function showResult(it, delta, o) {
   ];
   sheet = openSheet(body, { onClose: () => { stopTimer(); } });
   sheet.el.addEventListener('pointerdown', stopTimer);
-  if (!o.blocked) {
+  // s poznámkou se výsledek sám nezavírá, ať stihneš přečíst
+  if (!o.blocked && !it.note) {
     timerBar.classList.add('run');
     timer = setTimeout(() => sheet.close(), 2500);
   }
@@ -392,7 +536,7 @@ function showUnknown(ean, similar) {
       h('div', { class: 'item', onclick: () => { close(); startWizard({ ean, from: s }); } },
         thumbEl(s, 160),
         h('div', { class: 'main' }, h('div', { class: 'name' }, itemName(s)), h('div', { class: 'sub' }, 'vel. ' + s.velikost + ' · ' + s.ean))),
-      similar.length > 1 ? h('div', { class: 'muted small' }, 'Dalších shodných kódů: ' + (similar.length - 1) + ' (jde o stejný typ, barvu se ověří v průvodci).') : null,
+      similar.length > 1 ? h('div', { class: 'muted small' }, 'Dalších shodných kódů: ' + (similar.length - 1) + '.') : null,
       h('div', { class: 'actions' },
         h('button', { onclick: () => { close(); startWizard({ ean, from: s }); } }, 'Ano, použít jeho údaje'),
         h('button', { class: 'secondary', onclick: () => { close(); openPicker({ title: 'Vyber podobné zboží', onPick: (it) => startWizard({ ean, from: it }) }); } }, 'Ne, vybrat jiné zboží ze seznamu'),
@@ -411,19 +555,27 @@ function showUnknown(ean, similar) {
 
 /* ---------------- výběr ze seznamu ---------------- */
 
+const PICK_LIMIT = 40;
+
 function openPicker(o) {
   let sheet;
   const listEl = h('div', { class: 'picker-list' });
   const q = h('input', { type: 'search', placeholder: 'Hledat typ, barvu, velikost…', autocomplete: 'off' });
+  let limit = PICK_LIMIT;
   const draw = () => {
-    const items = sortedItems(S.items.filter((it) => matches(it, q.value)));
-    listEl.replaceChildren(...(items.length ? items.map((it) =>
+    const words = queryWords(q.value);
+    const all = sortedItems(S.items.filter((it) => matches(it, words)));
+    const items = all.slice(0, limit);
+    const rows = items.map((it) =>
       h('div', { class: 'item', style: 'margin:0', onclick: () => { sheet.close(false); o.onPick(it); } },
         thumbEl(it, 160),
-        h('div', { class: 'main' }, h('div', { class: 'name' }, itemName(it)), h('div', { class: 'sub' }, 'vel. ' + it.velikost + ' · ' + it.ean)),
-        h('div', { class: 'badge' + (it.ks === 0 ? ' zero' : '') }, it.ks))) : [h('div', { class: 'empty' }, 'Nic nenalezeno.')]));
+        h('div', { class: 'main' }, h('div', { class: 'name' }, itemName(it)), h('div', { class: 'sub' }, 'vel. ' + it.velikost + ' · ' + subText(it))),
+        h('div', { class: 'badge' + (it.ks === 0 ? ' zero' : '') }, it.ks)));
+    if (!rows.length) rows.push(h('div', { class: 'empty' }, 'Nic nenalezeno.'));
+    if (all.length > limit) rows.push(h('button', { class: 'secondary', onclick: () => { limit += PICK_LIMIT; draw(); } }, 'Zobrazit dalších (' + (all.length - limit) + ')'));
+    listEl.replaceChildren(...rows);
   };
-  q.addEventListener('input', draw);
+  q.addEventListener('input', debounce(() => { limit = PICK_LIMIT; draw(); }, 120));
   sheet = openSheet([
     h('h2', null, o.title || 'Vyber zboží'),
     q, listEl,
@@ -457,17 +609,34 @@ async function fileToDataUrl(file, max, quality) {
   return c.toDataURL('image/jpeg', quality);
 }
 
+// barvy z existujícího zboží (nejčastější první), počítané lokálně = okamžitě
+function knownColors() {
+  const m = new Map();
+  S.items.forEach((i) => {
+    if (!i.barva) return;
+    const k = i.barva.toLowerCase();
+    const e = m.get(k) || { n: 0, forms: {} };
+    e.n++; e.forms[i.barva] = (e.forms[i.barva] || 0) + 1;
+    m.set(k, e);
+  });
+  return [...m.entries()].map(([k, e]) => ({
+    key: k, n: e.n, label: Object.keys(e.forms).sort((a, b) => e.forms[b] - e.forms[a])[0]
+  })).sort((a, b) => b.n - a.n || CZ.compare(a.label, b.label));
+}
+
 function startWizard(o) {
   paused = true;
   const from = o.from || null;
   const w = {
     step: 0, ean: o.ean || '', noCode: !!o.noCode,
-    typ: from ? from.typ : '', newType: false, typeInfo: '',
+    typ: from ? from.typ : '', newType: false,
+    mat: from ? (from.mat || '') : '',
     barva: from ? from.barva : '', velikost: '',
+    note: '', crate: 0,
     photo: '', photoId: from && from.foto ? from.foto : '', fromThumb: from ? thumbUrl(from, 600) : '',
     noPhoto: false
   };
-  const STEPS = ['Typ', 'Barva', 'Velikost', 'Fotka', 'Potvrzení'];
+  const STEPS = ['Typ', 'Barva a materiál', 'Velikost', 'Fotka', 'Potvrzení'];
   let sheet;
   let err = '';
 
@@ -489,45 +658,51 @@ function startWizard(o) {
   function stepType() {
     const sel = h('select', { id: 'w-typ' },
       h('option', { value: '' }, '— vyber typ —'),
-      S.types.map((t) => h('option', { value: t.typ }, t.typ)),
+      S.types.map((t) => h('option', { value: t }, t)),
       h('option', { value: NEW_TYPE }, '➕ Nový typ…'));
     sel.value = w.newType ? NEW_TYPE : w.typ;
     const newBox = h('div', { hidden: !w.newType },
       h('label', null, 'Název nového typu'),
-      h('input', { id: 'w-newtyp', value: w.newType ? w.typ : '', placeholder: 'např. Mikina' }),
-      h('label', null, 'Dodatečné info k typu (nepovinné, platí pro všechny barvy a velikosti)'),
-      h('textarea', { id: 'w-info' }, w.typeInfo));
-    const infoBox = h('div', { class: 'muted small', style: 'margin-top:8px' });
-    const showInfo = () => {
-      const t = S.types.find((x) => x.typ === sel.value);
-      infoBox.textContent = t && t.info ? 'Info k typu: ' + t.info : '';
-    };
-    sel.addEventListener('change', () => {
-      newBox.hidden = sel.value !== NEW_TYPE;
-      showInfo();
-    });
-    showInfo();
-    return [h('label', null, 'Typ'), sel, infoBox, newBox, nav(() => {
+      h('input', { id: 'w-newtyp', value: w.newType ? w.typ : '', placeholder: 'např. Mikina' }));
+    sel.addEventListener('change', () => { newBox.hidden = sel.value !== NEW_TYPE; });
+    return [h('label', null, 'Typ'), sel, newBox, nav(() => {
       if (sel.value === NEW_TYPE) {
         const n = $('#w-newtyp').value.trim();
         if (!n) { err = 'Vyplň název nového typu.'; return draw(); }
-        const dup = S.types.find((t) => t.typ.toLowerCase() === n.toLowerCase());
-        w.newType = !dup; w.typ = dup ? dup.typ : n; w.typeInfo = dup ? '' : $('#w-info').value.trim();
+        const dup = S.types.find((t) => t.toLowerCase() === n.toLowerCase());
+        w.newType = !dup; w.typ = dup || n;
       } else if (!sel.value) { err = 'Vyber typ zboží.'; return draw(); }
-      else { w.newType = false; w.typ = sel.value; w.typeInfo = ''; }
+      else { w.newType = false; w.typ = sel.value; }
       next();
     })];
   }
 
   function stepColor() {
-    const colors = [...new Set(S.items.map((i) => i.barva).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'cs'));
-    const inp = h('input', { id: 'w-barva', list: 'w-colors', value: w.barva, placeholder: 'např. černá', autocomplete: 'off' });
-    return [h('label', null, 'Barva'), inp,
-      h('datalist', { id: 'w-colors' }, colors.map((c) => h('option', { value: c }))),
+    const colors = knownColors();
+    const inp = h('input', { id: 'w-barva', value: w.barva, placeholder: 'např. černá', autocomplete: 'off', autocapitalize: 'none' });
+    const chipBox = h('div', { class: 'chips' });
+    const drawChips = () => {
+      const q = inp.value.trim().toLowerCase();
+      const list = colors.filter((c) => !q || c.key.includes(q)).slice(0, 14);
+      chipBox.replaceChildren(...list.map((c) =>
+        h('button', { type: 'button', class: 'chip' + (c.key === q ? ' on' : ''), onclick: () => { inp.value = c.label; drawChips(); } }, c.label)));
+    };
+    inp.addEventListener('input', drawChips);
+    drawChips();
+    const matSel = S.mats.length ? h('select', { id: 'w-mat' },
+      h('option', { value: '' }, '— bez materiálu —'),
+      S.mats.map((m) => h('option', { value: m }, m))) : null;
+    if (matSel) matSel.value = S.mats.includes(w.mat) ? w.mat : '';
+    return [
+      h('label', null, 'Barva'), inp, chipBox,
+      matSel ? [h('label', null, 'Materiál (nepovinné)'), matSel] : null,
       nav(() => {
-        const v = inp.value.trim();
+        let v = inp.value.trim();
         if (!v) { err = 'Vyplň barvu.'; return draw(); }
-        w.barva = v; next();
+        const known = colors.find((c) => c.key === v.toLowerCase());
+        w.barva = known ? known.label : v;     // sjednotí velká/malá písmena s existující barvou
+        w.mat = matSel ? matSel.value : '';
+        next();
       })];
   }
 
@@ -548,13 +723,13 @@ function startWizard(o) {
     const file = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
     const prev = h('img', { class: 'photo-prev', alt: '' });
     const shown = () => w.photo || (w.photoId ? w.fromThumb : '');
+    const msgEl = h('div', { class: 'muted', style: 'margin:8px 0' });
     const refresh = () => {
       const u = shown();
       prev.style.display = u ? 'block' : 'none';
       if (u) prev.src = u;
       msgEl.textContent = w.photo ? 'Nová fotka je připravená.' : (w.photoId ? 'Použije se stejná fotka jako u předvyplněného zboží. Můžeš vyfotit novou.' : (w.noPhoto ? 'Zboží bude bez fotky.' : 'Vyfoť zboží.'));
     };
-    const msgEl = h('div', { class: 'muted', style: 'margin:8px 0' });
     file.addEventListener('change', async () => {
       const f = file.files && file.files[0];
       if (!f) return;
@@ -577,27 +752,37 @@ function startWizard(o) {
   }
 
   function stepConfirm() {
-    const info = w.newType ? w.typeInfo : ((S.types.find((t) => t.typ === w.typ) || {}).info || '');
     const u = w.photo || (w.photoId ? w.fromThumb : '');
+    const noteArea = h('textarea', { placeholder: 'Poznámka k tomuto zboží (nepovinné)', maxlength: '500' }, w.note);
+    noteArea.addEventListener('input', () => { w.note = noteArea.value; });
+    const crateSel = h('select', null,
+      h('option', { value: '0' }, '— bez bedýnky —'),
+      Array.from({ length: S.maxCrate }, (_, i) => h('option', { value: String(i + 1) }, crateLabel(i + 1))));
+    crateSel.value = String(w.crate || 0);
+    crateSel.addEventListener('change', () => { w.crate = Number(crateSel.value); });
     return [
       u ? h('img', { class: 'photo-prev', src: u, alt: '' }) : null,
       h('dl', { class: 'kv' },
         h('dt', null, 'Typ'), h('dd', null, w.typ + (w.newType ? ' (nový)' : '')),
+        w.mat ? [h('dt', null, 'Materiál'), h('dd', null, w.mat)] : null,
         h('dt', null, 'Barva'), h('dd', null, w.barva),
         h('dt', null, 'Velikost'), h('dd', null, w.velikost),
         h('dt', null, 'Kód'), h('dd', null, w.noCode ? '(interní kód přidělí systém)' : w.ean),
-        info ? [h('dt', null, 'Info k typu'), h('dd', null, info)] : null,
         h('dt', null, 'Skladem'), h('dd', null, '1 ks')),
+      h('label', null, 'Bedýnka (nepovinné)'), crateSel,
+      h('label', null, 'Poznámka (nepovinné)'), noteArea,
       nav(async (ev) => {
         const btn = ev.currentTarget; btn.disabled = true;
         try {
           const r = await api('create', {
-            ean: w.ean, noCode: w.noCode, typ: w.typ, typeInfo: w.typeInfo, barva: w.barva, velikost: w.velikost,
+            ean: w.ean, noCode: w.noCode, typ: w.typ, mat: w.mat, barva: w.barva, velikost: w.velikost,
+            note: w.note.trim(), crate: w.crate || undefined,
             photo: w.photo || undefined, photoId: !w.photo && w.photoId ? w.photoId : undefined
           });
           S.types = r.types;
           const it = Object.assign({}, r.item);
           if (w.photo) { thumbs[it.ean] = w.photo; }
+          if (w.crate) localStorage.setItem(LS_CRATE, String(w.crate));
           upsertItem(it);
           toast('Založeno: ' + itemName(it) + ', ' + it.velikost + ' (1 ks)');
           sheet.close();
@@ -622,40 +807,96 @@ function startWizard(o) {
 
 /* ---------------- přehled ---------------- */
 
+const LIST_LIMIT = 80;
+let listLimit = LIST_LIMIT;
+
 function renderList() {
   const listEl = $('#list');
   if (!listEl) return;
   const sel = $('#filter-type');
   const cur = sel.value;
-  sel.replaceChildren(h('option', { value: '' }, 'Všechny typy'), ...S.types.map((t) => h('option', { value: t.typ }, t.typ)));
-  sel.value = S.types.some((t) => t.typ === cur) ? cur : '';
+  sel.replaceChildren(h('option', { value: '' }, 'Všechny typy'), ...S.types.map((t) => h('option', { value: t }, t)));
+  sel.value = S.types.includes(cur) ? cur : '';
 
   const total = S.items.reduce((a, i) => a + i.ks, 0);
   $('#totals').textContent = S.items.length + ' položek · ' + total + ' ks celkem';
 
-  const q = $('#search').value;
+  const words = queryWords($('#search').value);
   const typ = sel.value;
-  const items = sortedItems(S.items.filter((it) => (!typ || it.typ === typ) && matches(it, q)));
-  if (!items.length) {
+  const all = sortedItems(S.items.filter((it) => (!typ || it.typ === typ) && matches(it, words)));
+  if (!all.length) {
     listEl.replaceChildren(h('div', { class: 'empty' }, S.items.length ? 'Nic nenalezeno.' : 'Sklad je zatím prázdný. Naskenuj první kus.'));
     return;
   }
+  const sums = {};
+  all.forEach((x) => { sums[x.typ] = (sums[x.typ] || 0) + x.ks; });
+  const shown = all.slice(0, listLimit);
   const out = [];
   let curTyp = null;
-  items.forEach((it) => {
+  shown.forEach((it) => {
     if (it.typ !== curTyp) {
       curTyp = it.typ;
-      const sum = items.filter((x) => x.typ === curTyp).reduce((a, x) => a + x.ks, 0);
-      out.push(h('div', { class: 'group-h' }, h('span', null, curTyp), h('span', null, sum + ' ks')));
+      out.push(h('div', { class: 'group-h' }, h('span', null, curTyp), h('span', null, sums[curTyp] + ' ks')));
     }
     out.push(h('div', { class: 'item', onclick: () => openDetail(it.ean) },
       thumbEl(it, 160),
       h('div', { class: 'main' },
         h('div', { class: 'name' }, it.barva + ' · vel. ' + it.velikost),
-        h('div', { class: 'sub' }, it.ean)),
+        h('div', { class: 'sub' }, subText(it))),
       h('div', { class: 'badge' + (it.ks === 0 ? ' zero' : '') }, it.ks)));
   });
+  if (all.length > shown.length) {
+    out.push(h('div', { style: 'padding:8px 12px' }, h('button', { class: 'secondary wide', onclick: () => { listLimit += LIST_LIMIT; renderList(); } },
+      'Zobrazit dalších (' + (all.length - shown.length) + ')')));
+  }
   listEl.replaceChildren(...out);
+}
+
+// editor rozdělení po bedýnkách v detailu zboží
+function crateEditor(it, onSaved) {
+  const cr = Object.assign({}, it.crates);
+  const box = h('div');
+  const status = h('div');
+  const rows = h('div');
+  const addSel = h('select', null, Array.from({ length: S.maxCrate }, (_, i) => h('option', { value: String(i + 1) }, crateLabel(i + 1))));
+  const addNum = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: '1', style: 'max-width:90px' });
+  const sum = () => Object.values(cr).reduce((a, n) => a + n, 0);
+  const draw = () => {
+    const nums = Object.keys(cr).map(Number).sort((a, b) => a - b);
+    rows.replaceChildren(...nums.map((c) => {
+      const inp = h('input', { type: 'number', inputmode: 'numeric', min: '0', step: '1', value: String(cr[c]), style: 'max-width:90px' });
+      inp.addEventListener('input', () => { cr[c] = Math.max(0, Math.floor(Number(inp.value) || 0)); upd(); });
+      return h('div', { class: 'row', style: 'margin-bottom:6px' },
+        h('div', { class: 'fixed', style: 'min-width:56px;font-weight:700' }, crateLabel(c)), inp,
+        h('button', { class: 'fixed secondary', style: 'min-height:40px', onclick: () => { delete cr[c]; draw(); } }, '✕'));
+    }));
+    upd();
+  };
+  const upd = () => {
+    const un = it.ks - sum();
+    status.replaceChildren(h('div', { class: un < 0 ? 'errbox' : 'muted small' },
+      un < 0 ? 'Součet v bedýnkách (' + sum() + ') je větší než celkový počet (' + it.ks + ').' : 'V bedýnkách: ' + sum() + ' ks · bez bedýnky: ' + un + ' ks'));
+  };
+  draw();
+  box.append(
+    h('label', null, 'Rozdělení po bedýnkách'),
+    rows, status,
+    h('div', { class: 'row', style: 'margin-top:8px' }, addSel, addNum,
+      h('button', { class: 'fixed secondary', onclick: () => {
+        const c = Number(addSel.value);
+        cr[c] = (cr[c] || 0) + Math.max(1, Math.floor(Number(addNum.value) || 1));
+        draw();
+      } }, 'Přidat')),
+    h('button', { class: 'secondary wide', style: 'margin-top:8px', onclick: async (ev) => {
+      const b = ev.currentTarget; b.disabled = true;
+      try {
+        const r = await api('setCrates', { ean: it.ean, crates: cr });
+        upsertItem(r.item);
+        toast('Bedýnky uloženy.');
+        onSaved();
+      } catch (e) { b.disabled = false; handleError(e); }
+    } }, 'Uložit bedýnky'));
+  return box;
 }
 
 function openDetail(ean) {
@@ -669,8 +910,15 @@ function openDetail(ean) {
     const adjust = async (d, btn) => {
       btn.disabled = true;
       try {
-        const r = await api('scan', { ean, delta: d });
+        let crate = 0;
+        if (!(d === -1 && it.ks <= 0)) {
+          const c = await askCrate(it, d);
+          if (c === null) { btn.disabled = false; return; }
+          crate = c;
+        }
+        const r = await api('scan', { ean, delta: d, crate: crate || undefined });
         if (r.blocked) toast('Stav je už 0 ks.', true);
+        if (crate) localStorage.setItem(LS_CRATE, String(crate));
         upsertItem(r.item);
         draw();
       } catch (e) { btn.disabled = false; handleError(e); }
@@ -682,32 +930,36 @@ function openDetail(ean) {
       h('h2', { style: 'margin-top:12px' }, itemName(it)),
       h('dl', { class: 'kv' },
         h('dt', null, 'Velikost'), h('dd', null, it.velikost),
+        it.mat ? [h('dt', null, 'Materiál'), h('dd', null, it.mat)] : null,
         h('dt', null, 'Kód'), h('dd', null, it.ean),
-        h('dt', null, 'Info k typu'), h('dd', null, it.info || '—')),
+        h('dt', null, 'Bedýnky'), h('dd', null, cratesText(it) || '—'),
+        h('dt', null, 'Poznámka'), h('dd', null, it.note || '—')),
       h('div', { class: 'stepper' }, minus, h('div', { class: 'num' }, it.ks), plus),
-      h('label', null, 'Opravit počet kusů'),
+      h('label', null, 'Opravit celkový počet kusů'),
       h('div', { class: 'row' }, num,
         h('button', { class: 'fixed secondary', onclick: async (ev) => {
           const b = ev.currentTarget; b.disabled = true;
           try { const r = await api('setCount', { ean, count: Number(num.value) }); upsertItem(r.item); toast('Počet uložen.'); draw(); }
           catch (e) { b.disabled = false; handleError(e); }
         } }, 'Uložit')),
+      crateEditor(it, draw),
       h('div', { class: 'actions' },
-        h('button', { class: 'secondary', onclick: () => drawEdit() }, 'Upravit zboží / typ / fotku'),
+        h('button', { class: 'secondary', onclick: () => drawEdit() }, 'Upravit zboží / fotku / poznámku'),
         h('button', { class: 'ghost', onclick: () => sheet.close() }, 'Zavřít'))
     ]);
   };
 
   const drawEdit = () => {
     const it = find();
-    const e = { barva: it.barva, velikost: it.velikost, typ: it.typ, photo: '', removePhoto: false, info: it.info || '' };
-    const typSel = h('select', null, S.types.map((t) => h('option', { value: t.typ }, t.typ)));
+    const e = { photo: '', removePhoto: false };
+    const typSel = h('select', null, S.types.map((t) => h('option', { value: t }, t)));
     typSel.value = it.typ;
     const barva = h('input', { value: it.barva });
     const velSel = h('select', null, S.sizes.map((s) => h('option', { value: s }, s)));
     velSel.value = it.velikost;
-    const infoArea = h('textarea', null, e.info);
-    typSel.addEventListener('change', () => { const t = S.types.find((x) => x.typ === typSel.value); infoArea.value = t ? t.info : ''; });
+    const matSel = h('select', null, h('option', { value: '' }, '— bez materiálu —'), S.mats.map((m) => h('option', { value: m }, m)));
+    matSel.value = S.mats.includes(it.mat) ? it.mat : '';
+    const noteArea = h('textarea', { maxlength: '500', placeholder: 'Poznámka k tomuto zboží' }, it.note || '');
     const prev = h('img', { class: 'photo-prev', alt: '', style: 'display:none' });
     const showPrev = () => { const u = e.photo || (e.removePhoto ? '' : thumbUrl(it, 800)); prev.style.display = u ? 'block' : 'none'; if (u) prev.src = u; };
     showPrev();
@@ -724,19 +976,19 @@ function openDetail(ean) {
       prev, file,
       h('button', { class: 'secondary wide', style: 'margin-top:8px', onclick: () => file.click() }, '📷 Nová fotka'),
       h('label', null, 'Typ'), typSel,
-      h('label', null, 'Dodatečné info k typu (platí pro všechny barvy a velikosti)'), infoArea,
+      S.mats.length ? [h('label', null, 'Materiál'), matSel] : null,
       h('label', null, 'Barva'), barva,
       h('label', null, 'Velikost'), velSel,
+      h('label', null, 'Poznámka (jen k tomuto EAN)'), noteArea,
       errBox,
       h('div', { class: 'actions' },
         h('button', { onclick: async (ev) => {
           const b = ev.currentTarget; b.disabled = true;
           try {
-            const r = await api('update', { ean, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, photo: e.photo || undefined });
-            if (infoArea.value.trim() !== (r.item.info || '')) {
-              const t = await api('updateType', { typ: typSel.value, info: infoArea.value.trim() });
-              S.types = t.types; r.item.info = infoArea.value.trim();
-            } else S.types = r.types;
+            const payload = { ean, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, note: noteArea.value.trim(), photo: e.photo || undefined };
+            if (S.mats.length) payload.mat = matSel.value;
+            const r = await api('update', payload);
+            S.types = r.types;
             if (e.photo) thumbs[ean] = e.photo;
             upsertItem(r.item);
             toast('Uloženo.');
@@ -775,7 +1027,7 @@ async function doExport() {
     let sheet;
     sheet = openSheet([
       h('h2', null, 'Export hotový'),
-      h('div', { class: 'okbox' }, 'V Google Sheetu vznikl list „' + r.name + '“ (' + r.rows + ' řádků): Typ, Barva, EAN, Velikost, Celkem ks, Dodatečné info.'),
+      h('div', { class: 'okbox' }, 'V Google Sheetu vznikl list „' + r.name + '“ (' + r.rows + ' řádků): Typ, Materiál, Barva, EAN, Velikost, Celkem ks, Bedýnky, Poznámka.'),
       h('div', { class: 'actions' },
         h('a', { href: r.url, target: '_blank', rel: 'noopener' }, h('button', { class: 'wide' }, 'Otevřít Google Sheet')),
         h('button', { class: 'secondary', onclick: () => sheet.close() }, 'Zavřít'))
@@ -806,7 +1058,7 @@ function renderSetup() {
         try {
           const r = await api('state');
           lsSet(LS_CFG, cfg);
-          S = r.state; persist();
+          S = normState(r.state); lastLoad = Date.now(); persist();
           boot();
         } catch (e) {
           cfg = lsGet(LS_CFG);
@@ -820,10 +1072,12 @@ function renderSettings() {
   const root = $('#view-settings');
   const pinInp = h('input', { type: 'password', placeholder: 'Nové heslo', autocomplete: 'off' });
   const total = S.items.reduce((a, i) => a + i.ks, 0);
+  const engineText = engine === 'builtin' ? 'vestavěná čtečka telefonu (rychlá)' : engine === 'zxing' ? 'záložní čtečka ZXing (pomalejší)' : 'zatím nespuštěna';
   root.replaceChildren(h('div', { class: 'pad' },
     h('h2', null, 'Nastavení'),
     h('div', { class: 'okbox' }, cfg && cfg.pin ? 'Připojeno k API.' : 'Heslo chybí – zadej ho níže.'),
     h('div', { class: 'muted small' }, 'V paměti: ' + S.items.length + ' položek, ' + total + ' ks.'),
+    h('div', { class: 'muted small' }, 'Čtečka kódů: ' + engineText + '.'),
     h('label', null, 'Heslo'), pinInp,
     h('div', { class: 'actions', style: 'display:grid;gap:8px;margin-top:12px' },
       h('button', { onclick: async () => {
@@ -834,10 +1088,10 @@ function renderSettings() {
       h('button', { class: 'secondary', onclick: async () => { if (await loadState()) toast('Data obnovena.'); } }, 'Obnovit data ze serveru'),
       h('button', { class: 'danger', onclick: () => {
         if (!confirm('Odpojit apku od tohoto telefonu? Data v Google Sheetu zůstanou.')) return;
-        localStorage.removeItem(LS_CFG); localStorage.removeItem(LS_STATE);
-        cfg = null; S = { items: [], types: [], sizes: [] }; boot();
+        localStorage.removeItem(LS_CFG); localStorage.removeItem(LS_STATE); localStorage.removeItem(LS_CRATE);
+        cfg = null; S = normState(null); boot();
       } }, 'Odpojit tento telefon')),
-    h('p', { class: 'muted small', style: 'margin-top:24px' }, 'Seznamy typů a velikostí, i všechna data, najdeš v Google Sheetu (listy Zboží, Typy, Velikosti, Pohyby).')));
+    h('p', { class: 'muted small', style: 'margin-top:24px' }, 'Seznamy typů, velikostí a materiálů i všechna data najdeš v Google Sheetu (listy Zboží, Typy, Velikosti, Materiály, Pohyby).')));
 }
 
 /* ---------------- navigace a start ---------------- */
@@ -848,6 +1102,7 @@ function showView(name) {
   document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b.dataset.view === name));
   if (name === 'settings') renderSettings();
   if (name === 'list') renderList();
+  if (name === 'scan') refreshIfStale();
   kickScanner();
 }
 
@@ -893,11 +1148,20 @@ function init() {
     });
   });
   $('#btn-nocode').addEventListener('click', () => startWizard({ noCode: true }));
-  $('#search').addEventListener('input', renderList);
-  $('#filter-type').addEventListener('change', renderList);
+  $('#btn-torch').addEventListener('click', async () => {
+    if (!track) return;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: !torchOn }] });
+      torchOn = !torchOn;
+      $('#btn-torch').classList.toggle('on', torchOn);
+    } catch (e) { toast('Baterku se nepodařilo zapnout.', true); }
+  });
+  const rerender = debounce(() => { listLimit = LIST_LIMIT; renderList(); }, 150);
+  $('#search').addEventListener('input', rerender);
+  $('#filter-type').addEventListener('change', () => { listLimit = LIST_LIMIT; renderList(); });
   $('#btn-refresh').addEventListener('click', async () => { if (await loadState()) toast('Obnoveno.'); });
   $('#btn-export').addEventListener('click', doExport);
-  document.addEventListener('visibilitychange', kickScanner);
+  document.addEventListener('visibilitychange', () => { kickScanner(); if (!document.hidden && view === 'scan') refreshIfStale(); });
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
