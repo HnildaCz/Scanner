@@ -466,7 +466,7 @@ async function handleCode(ean, delta) {
     if (r.found) {
       const it = upsertItem(r.item);
       if (crate && delta === 1) localStorage.setItem(LS_CRATE, String(crate));
-      showResult(it, delta, { blocked: !!r.blocked, crate });
+      showResult(it, delta, { blocked: !!r.blocked, crate, logRow: r.logRow });
       return;
     }
     if (delta === -1) {
@@ -519,6 +519,8 @@ function askCrate(it, delta) {
 function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
   const out = delta === -1;
   let done = o.blocked ? 0 : 1;               // kolik kusů tímto oknem přibylo/ubylo
+  let logRows = o.logRow ? [o.logRow] : [];    // řádky v Pohybech (kvůli doplnění ceny / zrušení výdeje)
+  let savedPrice = null;                       // cena za 1 ks zadaná při výdeji
   const timerBar = h('i');
   const ksEl = h('div', { class: 'ks' }, it.ks + ' ks');
   const deltaEl = h('div', { class: 'delta' + (out ? ' out' : '') }, o.blocked ? 'beze změny' : (out ? '−1 vydáno' : '+1 přijato'));
@@ -566,8 +568,9 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
     const n = Math.max(1, Math.floor(Number(moreInp.value) || 1));
     b.disabled = true;
     try {
-      const r = await api('scan', { ean: it.ean, delta: out ? -1 : 1, qty: n, crate: o.crate || undefined });
+      const r = await api('scan', { ean: it.ean, delta: out ? -1 : 1, qty: n, crate: o.crate || undefined, price: out && savedPrice !== null ? savedPrice : undefined });
       if (r.blocked) { toast(r.note || 'Nelze odečíst.', true); b.disabled = false; return; }
+      if (r.logRow) logRows.push(r.logRow);
       it = upsertItem(r.item);
       done += n;
       if (o.crate && !out) localStorage.setItem(LS_CRATE, String(o.crate));
@@ -581,6 +584,25 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
   const moreRow = o.blocked ? null : h('div', null,
     h('div', { class: 'muted small', style: 'margin-top:12px' }, out ? 'Odečíst další kusy:' : 'Přidat další kusy (stejné zboží):'),
     h('div', { class: 'row', style: 'margin-top:6px' }, moreInp, moreBtn));
+  // cena za 1 ks při výdeji (nepovinná, ukládá se do listu Pohyby)
+  const priceInp = h('input', { inputmode: 'decimal', autocomplete: 'off', placeholder: 'Kč za 1 ks', style: 'max-width:140px' });
+  const priceMsg = h('div');
+  const priceBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: async (ev) => {
+    const b = ev.currentTarget; stopTimer();
+    const raw = priceInp.value.trim();
+    if (!logRows.length) { toast('Výdej už je vrácený, cena se neukládá.', true); return; }
+    b.disabled = true;
+    try {
+      const r = await api('setPrice', { ean: it.ean, rows: logRows, price: raw });
+      savedPrice = r.price === null ? null : r.price;
+      priceMsg.replaceChildren(h('div', { class: 'okbox' }, savedPrice === null ? 'Cena odstraněna.'
+        : 'Cena uložena: ' + savedPrice + ' Kč/ks' + (done > 1 ? ' (celkem ' + Math.round(savedPrice * done * 100) / 100 + ' Kč)' : '')));
+    } catch (e) { handleError(e); }
+    b.disabled = false;
+  } }, 'Uložit cenu');
+  const priceRow = out && !o.blocked ? h('div', null,
+    h('div', { class: 'muted small', style: 'margin-top:12px' }, 'Prodejní cena (nepovinné):'),
+    h('div', { class: 'row', style: 'margin-top:6px' }, priceInp, priceBtn), priceMsg) : null;
   const resThumb = thumbEl(it, 160);
   if (it.foto || thumbs[it.ean]) { resThumb.style.cursor = 'zoom-in'; resThumb.addEventListener('click', () => openPhoto(it)); }
   const body = [
@@ -592,6 +614,7 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
         h('div', { class: 'muted small' }, it.ean)),
       h('div', null, ksEl, deltaEl)),
     crateRow,
+    priceRow,
     moreRow,
     it.note ? h('div', { class: 'warnbox' }, 'Poznámka: ' + it.note) : null,
     o.blocked ? h('div', { class: 'errbox' }, 'Stav je už 0 ks, nelze odečíst.') : null,
@@ -604,9 +627,9 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
           stopTimer();
           const b = ev.currentTarget; b.disabled = true;
           try {
-            const r = await api('scan', { ean: it.ean, delta: -delta, qty: Math.max(1, done), crate: o.crate || undefined });
+            const r = await api('scan', { ean: it.ean, delta: -delta, qty: Math.max(1, done), crate: o.crate || undefined, cancelRows: out && logRows.length ? logRows : undefined });
             const u = upsertItem(r.item);
-            done = 0;
+            done = 0; logRows = [];
             ksEl.textContent = u.ks + ' ks';
             deltaEl.textContent = 'vráceno zpět';
             msg.replaceChildren(h('div', { class: 'okbox' }, 'Poslední změna vrácena.'));
@@ -618,8 +641,8 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
   renderCrate();
   sheet = openSheet(body, { onClose: () => { stopTimer(); } });
   sheet.el.addEventListener('pointerdown', stopTimer);
-  // s poznámkou se výsledek sám nezavírá, ať stihneš přečíst
-  if (!o.blocked && !it.note) {
+  // s poznámkou a při výdeji (pole Cena) se výsledek sám nezavírá
+  if (!o.blocked && !it.note && !out) {
     timerBar.classList.add('run');
     timer = setTimeout(() => sheet.close(), 2500);
   }
