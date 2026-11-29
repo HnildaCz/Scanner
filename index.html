@@ -34,6 +34,19 @@
         <input id="manual-code" inputmode="numeric" autocomplete="off" placeholder="Kód ručně">
         <button type="submit">OK</button>
       </form>
+      <div id="batchbar" class="batchbar" hidden>
+        <div class="bb-top"><b id="batch-title"></b><span id="batch-count" class="muted"></span></div>
+        <div class="bb-row">
+          <label for="batch-qty">Další sken přidá</label>
+          <input id="batch-qty" type="number" inputmode="numeric" min="1" step="1" value="1">
+          <span>ks</span>
+        </div>
+        <div class="bb-row">
+          <button id="batch-undo" class="secondary" type="button">Vrátit poslední</button>
+          <button id="batch-end" type="button">Ukončit</button>
+        </div>
+      </div>
+      <button id="btn-batch" class="secondary wide">📦 Režim bedýnky (víc kusů do jedné)</button>
       <button id="btn-pick" class="secondary wide">Vybrat ze seznamu (bez kódu)</button>
       <button id="btn-nocode" class="ghost wide">Založit nové zboží bez čárového kódu</button>
     </div>
@@ -43,11 +56,17 @@
   <section id="view-list" class="view" hidden>
     <header class="list-head">
       <div class="totals" id="totals"></div>
-      <input id="search" type="search" placeholder="Hledat typ, barvu, velikost, kód…">
-      <div class="row">
-        <select id="filter-type"><option value="">Všechny typy</option></select>
-        <button id="btn-refresh" class="icon" title="Obnovit">⟳</button>
-        <button id="btn-export" class="secondary">Export do Sheetu</button>
+      <div class="seg" id="list-seg">
+        <button data-lv="items" class="on">Zboží</button>
+        <button data-lv="crates">Bedýnky</button>
+      </div>
+      <div id="list-filters">
+        <input id="search" type="search" placeholder="Hledat typ, barvu, velikost, kód…">
+        <div class="row" style="margin-top:8px">
+          <select id="filter-type"><option value="">Všechny typy</option></select>
+          <button id="btn-refresh" class="icon" title="Obnovit">⟳</button>
+          <button id="btn-export" class="secondary">Export do Sheetu</button>
+        </div>
       </div>
     </header>
     <div id="list"></div>

@@ -132,3 +132,30 @@ label { display: block; font-weight: 600; margin: 12px 0 6px; }
 .torch { position: absolute; top: 10px; right: 10px; width: 48px; min-height: 48px; padding: 0; border-radius: 24px;
   background: rgba(0,0,0,.55); font-size: 22px; z-index: 2; }
 .torch.on { background: #f59e0b; }
+
+/* fotka ve velkém */
+.photo-prev.zoomable { cursor: zoom-in; }
+.lightbox { position: fixed; inset: 0; z-index: 70; background: rgba(0,0,0,.94); display: flex; align-items: center; justify-content: center; }
+.lightbox img { max-width: 100%; max-height: 100%; object-fit: contain; touch-action: pinch-zoom pan-x pan-y; }
+.lb-close { position: absolute; top: calc(12px + env(safe-area-inset-top)); right: 12px; width: 48px; height: 48px; padding: 0; border-radius: 24px; background: rgba(255,255,255,.2); color: #fff; font-size: 22px; }
+.lb-hint { position: absolute; left: 0; right: 0; bottom: calc(14px + env(safe-area-inset-bottom)); text-align: center; color: #d1d5db; font-size: 13px; pointer-events: none; }
+
+/* režim bedýnky */
+.batchbar { background: #ecfdf5; border: 2px solid var(--accent); border-radius: 14px; padding: 12px; display: grid; gap: 8px; }
+.bb-top { display: flex; justify-content: space-between; align-items: baseline; }
+.bb-top b { font-size: 18px; }
+.bb-row { display: flex; gap: 8px; align-items: center; }
+.bb-row label { margin: 0; font-weight: 600; flex: 1; }
+.bb-row input { max-width: 90px; }
+.bb-row button { flex: 1; }
+
+/* přehled bedýnek */
+.list-head .seg { margin: 8px 0; }
+.crate-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 8px 12px; }
+.crate-card { background: #fff; color: var(--ink); border: 1px solid #d1d5db; border-radius: 14px; padding: 12px 8px; text-align: center; display: grid; gap: 2px; }
+.crate-card.none { background: #fef3c7; border-color: #f59e0b; }
+.cc-name { font-weight: 800; font-size: 18px; }
+.cc-ks { font-size: 22px; font-weight: 800; color: var(--accent); }
+.cc-sub { font-size: 12px; color: var(--muted); }
+.item .col { display: grid; gap: 6px; justify-items: end; }
+button.mini { min-height: 34px; padding: 4px 10px; font-size: 13px; }

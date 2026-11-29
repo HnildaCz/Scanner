@@ -31,6 +31,8 @@ const crateLabel = (n) => 'H' + n;
 const LS_CFG = 'sklad_cfg';
 const LS_STATE = 'sklad_state';
 const LS_CRATE = 'sklad_last_crate';
+const LS_FILTER = 'sklad_filter_type';
+const LS_LISTMODE = 'sklad_list_mode';
 const lsGet = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* plné úložiště */ } };
 
@@ -53,6 +55,10 @@ let busy = 0;                 // běžící požadavky
 let overlays = 0;             // otevřené bottom sheety
 let paused = false;           // skener pozastaven (zpracování kódu)
 let lastCode = '', lastCodeAt = 0;
+let batch = null;             // režim bedýnky: { crate, count, stack }
+let pendingQty = 0;           // počet kusů předaný průvodci (režim bedýnky)
+let listMode = localStorage.getItem(LS_LISTMODE) === 'crates' ? 'crates' : 'items';
+let filterTyp = localStorage.getItem(LS_FILTER) || '';
 let lastLoad = 0;
 const thumbs = {};            // ean -> dataURL čerstvě pořízené fotky (jen v paměti)
 
@@ -206,6 +212,23 @@ function matches(it, words) {
   return true;
 }
 const queryWords = (q) => String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
+
+/* ---------------- fotka ve velkém ---------------- */
+
+function openPhoto(it) {
+  const url = thumbUrl(it, 1600);
+  if (!url) return;
+  overlays++;
+  let closed = false;
+  const close = () => { if (closed) return; closed = true; box.remove(); overlays--; kickScanner(); };
+  const img = h('img', { src: url, alt: '', referrerpolicy: 'no-referrer' });
+  img.addEventListener('error', () => { close(); toast('Fotku se nepodařilo načíst.', true); });
+  const box = h('div', { class: 'lightbox', onclick: (e) => { if (e.target !== img) close(); } },
+    img,
+    h('button', { class: 'lb-close', type: 'button', 'aria-label': 'Zavřít', onclick: close }, '✕'),
+    h('div', { class: 'lb-hint' }, itemName(it) + ' · vel. ' + it.velikost + ' · dvěma prsty zvětšíš'));
+  $('#sheets').append(box);
+}
 
 /* ---------------- bottom sheets ---------------- */
 
@@ -409,22 +432,40 @@ function onCode(raw) {
 
 /* ---------------- zpracování kódu ---------------- */
 
+// Bedýnka se při skenu nevybírá: příjem jde do naposledy použité bedýnky, výdej z bedýnky, kde kus je.
+// Změnit ji jde v okně s výsledkem. Vrací číslo bedýnky, 0 = bez bedýnky, null = není jasné (zeptat se).
+function autoCrate(it, delta, last) {
+  if (delta === 1) return last;
+  const used = cratesOf(it);
+  const unassigned = Math.max(0, it.ks - cratesSum(it));
+  if (last && it.crates[last] > 0) return last;
+  if (!used.length) return 0;
+  if (used.length === 1 && unassigned === 0) return used[0];
+  return null;
+}
+
 async function handleCode(ean, delta) {
   paused = true;
   try {
-    // zboží známe lokálně -> hned se zeptáme na bedýnku (bez čekání na server)
+    if (batch && delta === 1) { await batchScan(ean); return; }
     const local = S.items.find((x) => x.ean === ean);
+    const last = Number(localStorage.getItem(LS_CRATE)) || 0;
     let crate = 0;
-    if (local && !(delta === -1 && local.ks <= 0)) {
-      const c = await askCrate(local, delta);
-      paused = true;
-      if (c === null) { paused = false; return; }   // zrušeno
-      crate = c;
+    if (delta === 1) {
+      crate = last;
+    } else if (local && local.ks > 0) {
+      const a = autoCrate(local, delta, last);
+      if (a === null) {                              // výdej z víc bedýnek: nutné vybrat
+        const c = await askCrate(local, delta);
+        paused = true;
+        if (c === null) { paused = false; return; }  // zrušeno
+        crate = c;
+      } else crate = a;
     }
     const r = await api('scan', { ean, delta, crate: crate || undefined });
     if (r.found) {
       const it = upsertItem(r.item);
-      if (crate) localStorage.setItem(LS_CRATE, String(crate));
+      if (crate && delta === 1) localStorage.setItem(LS_CRATE, String(crate));
       showResult(it, delta, { blocked: !!r.blocked, crate });
       return;
     }
@@ -475,25 +516,83 @@ function askCrate(it, delta) {
   });
 }
 
-function showResult(it, delta, o) {
+function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
   const out = delta === -1;
+  let done = o.blocked ? 0 : 1;               // kolik kusů tímto oknem přibylo/ubylo
   const timerBar = h('i');
   const ksEl = h('div', { class: 'ks' }, it.ks + ' ks');
   const deltaEl = h('div', { class: 'delta' + (out ? ' out' : '') }, o.blocked ? 'beze změny' : (out ? '−1 vydáno' : '+1 přijato'));
   const msg = h('div');
-  const crateLine = o.crate && !o.blocked ? h('div', { class: 'muted small' }, crateLabel(o.crate) + ': ' + (it.crates[o.crate] || 0) + ' ks v bedýnce') : null;
   let timer = null;
   let sheet;
   const stopTimer = () => { clearTimeout(timer); timerBar.classList.remove('run'); };
+  // bedýnka: zobrazení a změna (přesun kusu) přímo v tomto okně
+  const crateRow = h('div', { class: 'crate-row' });
+  const renderCrate = () => {
+    if (o.blocked) { crateRow.replaceChildren(); return; }
+    const where = o.crate ? crateLabel(o.crate) + ' (' + (it.crates[o.crate] || 0) + ' ks)' : 'bez bedýnky';
+    crateRow.replaceChildren(h('div', { class: 'row', style: 'margin-top:12px' },
+      h('div', { style: 'font-weight:700' }, 'Bedýnka: ' + where),
+      h('button', { class: 'fixed secondary', style: 'min-height:40px', onclick: showChange }, 'Změnit')));
+  };
+  const showChange = () => {
+    stopTimer();
+    const unassigned = Math.max(0, it.ks - cratesSum(it));
+    const nums = out ? cratesOf(it).filter((c) => c !== o.crate)
+      : Array.from({ length: S.maxCrate }, (_, i) => i + 1).filter((c) => c !== o.crate);
+    const noneOk = o.crate !== 0 && (!out || unassigned > 0);
+    const apply = async (c) => {
+      try {
+        // příjem: kus se přesune z aktuální bedýnky do vybrané; výdej: kus se „vezme“ z jiné bedýnky
+        const r = await api('moveCrate', { ean: it.ean, from: out ? c : o.crate, to: out ? o.crate : c, qty: Math.max(1, done) });
+        it = upsertItem(r.item);
+        o.crate = c;
+        if (c && !out) localStorage.setItem(LS_CRATE, String(c));
+        renderCrate();
+      } catch (e) { handleError(e); renderCrate(); }
+    };
+    const grid = h('div', { class: 'crate-grid', style: 'margin-top:8px' }, nums.map((c) =>
+      h('button', { class: 'crate' + (it.crates[c] ? ' has' : ''), onclick: () => apply(c) }, crateLabel(c), it.crates[c] ? h('small', null, '×' + it.crates[c]) : null)));
+    crateRow.replaceChildren(
+      h('div', { class: 'muted small', style: 'margin-top:12px' }, (out ? 'Z které bedýnky kus ve skutečnosti je?' : 'Do které bedýnky kus patří?') + (done > 1 ? ' (přesune se ' + done + ' ks)' : '')),
+      grid,
+      noneOk ? h('button', { class: 'secondary wide', style: 'margin-top:8px', onclick: () => apply(0) }, 'Bez bedýnky') : null,
+      h('button', { class: 'ghost wide', onclick: renderCrate }, 'Zrušit'));
+  };
+  // další kusy najednou (stejné zboží, stejná bedýnka)
+  const moreInp = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: '1', style: 'max-width:90px' });
+  const moreBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: async (ev) => {
+    const b = ev.currentTarget; stopTimer();
+    const n = Math.max(1, Math.floor(Number(moreInp.value) || 1));
+    b.disabled = true;
+    try {
+      const r = await api('scan', { ean: it.ean, delta: out ? -1 : 1, qty: n, crate: o.crate || undefined });
+      if (r.blocked) { toast(r.note || 'Nelze odečíst.', true); b.disabled = false; return; }
+      it = upsertItem(r.item);
+      done += n;
+      if (o.crate && !out) localStorage.setItem(LS_CRATE, String(o.crate));
+      ksEl.textContent = it.ks + ' ks';
+      deltaEl.textContent = (out ? '−' : '+') + done + (out ? ' vydáno' : ' přijato');
+      moreInp.value = '1';
+      renderCrate();
+      b.disabled = false;
+    } catch (e) { handleError(e); b.disabled = false; }
+  } }, out ? 'Odečíst' : 'Přidat');
+  const moreRow = o.blocked ? null : h('div', null,
+    h('div', { class: 'muted small', style: 'margin-top:12px' }, out ? 'Odečíst další kusy:' : 'Přidat další kusy (stejné zboží):'),
+    h('div', { class: 'row', style: 'margin-top:6px' }, moreInp, moreBtn));
+  const resThumb = thumbEl(it, 160);
+  if (it.foto || thumbs[it.ean]) { resThumb.style.cursor = 'zoom-in'; resThumb.addEventListener('click', () => openPhoto(it)); }
   const body = [
     h('div', { class: 'res' },
-      thumbEl(it, 160),
+      resThumb,
       h('div', { class: 'main' },
         h('div', { class: 'name' }, itemName(it)),
         h('div', { class: 'muted' }, 'vel. ' + it.velikost + (it.mat ? ' · ' + it.mat : '')),
-        h('div', { class: 'muted small' }, it.ean),
-        crateLine),
+        h('div', { class: 'muted small' }, it.ean)),
       h('div', null, ksEl, deltaEl)),
+    crateRow,
+    moreRow,
     it.note ? h('div', { class: 'warnbox' }, 'Poznámka: ' + it.note) : null,
     o.blocked ? h('div', { class: 'errbox' }, 'Stav je už 0 ks, nelze odečíst.') : null,
     msg,
@@ -505,8 +604,9 @@ function showResult(it, delta, o) {
           stopTimer();
           const b = ev.currentTarget; b.disabled = true;
           try {
-            const r = await api('scan', { ean: it.ean, delta: -delta, crate: o.crate || undefined });
+            const r = await api('scan', { ean: it.ean, delta: -delta, qty: Math.max(1, done), crate: o.crate || undefined });
             const u = upsertItem(r.item);
+            done = 0;
             ksEl.textContent = u.ks + ' ks';
             deltaEl.textContent = 'vráceno zpět';
             msg.replaceChildren(h('div', { class: 'okbox' }, 'Poslední změna vrácena.'));
@@ -515,6 +615,7 @@ function showResult(it, delta, o) {
       }, 'Vrátit zpět'),
       h('button', { onclick: () => sheet.close() }, 'Skenovat dál'))
   ];
+  renderCrate();
   sheet = openSheet(body, { onClose: () => { stopTimer(); } });
   sheet.el.addEventListener('pointerdown', stopTimer);
   // s poznámkou se výsledek sám nezavírá, ať stihneš přečíst
@@ -551,6 +652,77 @@ function showUnknown(ean, similar) {
         h('button', { class: 'ghost', onclick: () => sheet.close() }, 'Zrušit')));
   }
   sheet = openSheet(body, { onClose: resume, sticky: true });
+}
+
+/* ---------------- režim bedýnky (víc kusů do jedné bedýnky) ---------------- */
+
+function batchQty() {
+  const n = Math.floor(Number($('#batch-qty').value) || 1);
+  return Math.min(10000, Math.max(1, n));
+}
+
+function updateBatchBar() {
+  const bar = $('#batchbar');
+  bar.hidden = !batch;
+  $('#mode-seg').hidden = !!batch;
+  $('#btn-batch').hidden = !!batch;
+  if (!batch) return;
+  $('#batch-title').textContent = '📦 Příjem do ' + crateLabel(batch.crate);
+  $('#batch-count').textContent = 'přidáno ' + batch.count + ' ks';
+  $('#batch-undo').disabled = !batch.stack.length;
+}
+
+async function batchScan(ean) {
+  const qty = batchQty();
+  const r = await api('scan', { ean, delta: 1, qty, crate: batch.crate });
+  if (r.found) {
+    const it = upsertItem(r.item);
+    batch.count += qty;
+    batch.stack.push({ ean, qty });
+    $('#batch-qty').value = '1';
+    updateBatchBar();
+    toast('+' + qty + ' · ' + itemName(it) + ' ' + it.velikost + ' → ' + crateLabel(batch.crate) + ' (' + (it.crates[batch.crate] || 0) + ' ks)');
+    paused = false;
+    return;
+  }
+  pendingQty = qty;
+  showUnknown(ean, (r.similar || []).map((x) => Object.assign({ mat: '', note: '', crates: {} }, x)));
+}
+
+function startBatch(crate) {
+  batch = { crate, count: 0, stack: [] };
+  mode = 1;                                   // režim bedýnky je vždy příjem
+  document.querySelectorAll('#mode-seg button').forEach((x) => x.classList.toggle('on', x.dataset.delta === '1'));
+  $('#mode-seg').classList.remove('out');
+  localStorage.setItem(LS_CRATE, String(crate));
+  $('#batch-qty').value = '1';
+  updateBatchBar();
+}
+
+function endBatch() {
+  if (!batch) return;
+  const n = batch.count, c = batch.crate;
+  batch = null;
+  updateBatchBar();
+  toast('Hotovo: ' + n + ' ks do ' + crateLabel(c));
+}
+
+function pickBatchCrate() {
+  paused = true;
+  const last = Number(localStorage.getItem(LS_CRATE)) || 0;
+  const totals = {};
+  S.items.forEach((it) => cratesOf(it).forEach((c) => { totals[c] = (totals[c] || 0) + it.crates[c]; }));
+  let sheet;
+  const grid = h('div', { class: 'crate-grid' }, Array.from({ length: S.maxCrate }, (_, i) => i + 1).map((c) =>
+    h('button', { class: 'crate' + (totals[c] ? ' has' : ''), onclick: () => { sheet.close(false); paused = false; startBatch(c); } },
+      crateLabel(c), totals[c] ? h('small', null, totals[c] + ' ks') : null)));
+  sheet = openSheet([
+    h('h2', null, 'Do které bedýnky?'),
+    h('div', { class: 'muted small' }, 'Každý další sken přidá kus do vybrané bedýnky, dokud režim neukončíš.'),
+    last ? h('button', { class: 'wide', style: 'margin:12px 0 4px;min-height:52px', onclick: () => { sheet.close(false); paused = false; startBatch(last); } }, 'Stejná jako minule: ' + crateLabel(last)) : null,
+    grid,
+    h('button', { class: 'ghost wide', onclick: () => sheet.close() }, 'Zrušit')
+  ], { onClose: () => { paused = false; } });
 }
 
 /* ---------------- výběr ze seznamu ---------------- */
@@ -632,10 +804,11 @@ function startWizard(o) {
     typ: from ? from.typ : '', newType: false,
     mat: from ? (from.mat || '') : '',
     barva: from ? from.barva : '', velikost: '',
-    note: '', crate: 0,
+    note: '', crate: Number(localStorage.getItem(LS_CRATE)) || 0,   // předvyplní naposledy použitou bedýnku
     photo: '', photoId: from && from.foto ? from.foto : '', fromThumb: from ? thumbUrl(from, 600) : '',
-    noPhoto: false
+    noPhoto: false, qty: pendingQty || 1
   };
+  pendingQty = 0;
   const STEPS = ['Typ', 'Barva a materiál', 'Velikost', 'Fotka', 'Potvrzení'];
   let sheet;
   let err = '';
@@ -760,6 +933,8 @@ function startWizard(o) {
       Array.from({ length: S.maxCrate }, (_, i) => h('option', { value: String(i + 1) }, crateLabel(i + 1))));
     crateSel.value = String(w.crate || 0);
     crateSel.addEventListener('change', () => { w.crate = Number(crateSel.value); });
+    const qtyInp = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: String(w.qty) });
+    qtyInp.addEventListener('input', () => { w.qty = Math.min(10000, Math.max(1, Math.floor(Number(qtyInp.value) || 1))); });
     return [
       u ? h('img', { class: 'photo-prev', src: u, alt: '' }) : null,
       h('dl', { class: 'kv' },
@@ -768,7 +943,7 @@ function startWizard(o) {
         h('dt', null, 'Barva'), h('dd', null, w.barva),
         h('dt', null, 'Velikost'), h('dd', null, w.velikost),
         h('dt', null, 'Kód'), h('dd', null, w.noCode ? '(interní kód přidělí systém)' : w.ean),
-        h('dt', null, 'Skladem'), h('dd', null, '1 ks')),
+        h('dt', null, 'Skladem'), h('dd', null, h('div', { class: 'row' }, qtyInp, h('span', { class: 'fixed' }, 'ks')))),
       h('label', null, 'Bedýnka (nepovinné)'), crateSel,
       h('label', null, 'Poznámka (nepovinné)'), noteArea,
       nav(async (ev) => {
@@ -776,7 +951,7 @@ function startWizard(o) {
         try {
           const r = await api('create', {
             ean: w.ean, noCode: w.noCode, typ: w.typ, mat: w.mat, barva: w.barva, velikost: w.velikost,
-            note: w.note.trim(), crate: w.crate || undefined,
+            note: w.note.trim(), crate: w.crate || undefined, ks: w.qty,
             photo: w.photo || undefined, photoId: !w.photo && w.photoId ? w.photoId : undefined
           });
           S.types = r.types;
@@ -784,7 +959,8 @@ function startWizard(o) {
           if (w.photo) { thumbs[it.ean] = w.photo; }
           if (w.crate) localStorage.setItem(LS_CRATE, String(w.crate));
           upsertItem(it);
-          toast('Založeno: ' + itemName(it) + ', ' + it.velikost + ' (1 ks)');
+          toast('Založeno: ' + itemName(it) + ', ' + it.velikost + ' (' + it.ks + ' ks)');
+          if (batch && w.crate === batch.crate) { batch.count += it.ks; updateBatchBar(); }
           sheet.close();
         } catch (e) {
           btn.disabled = false;
@@ -792,7 +968,7 @@ function startWizard(o) {
           if (e.code === 'AUTH') { sheet.close(); handleError(e); return; }
           draw();
         }
-      }, 'Založit (1 ks)')
+      }, 'Založit')
     ];
   }
 
@@ -813,10 +989,13 @@ let listLimit = LIST_LIMIT;
 function renderList() {
   const listEl = $('#list');
   if (!listEl) return;
+  document.querySelectorAll('#list-seg button').forEach((b) => b.classList.toggle('on', b.dataset.lv === listMode));
+  $('#list-filters').hidden = listMode === 'crates';
+  if (listMode === 'crates') { renderCrates(); return; }
   const sel = $('#filter-type');
-  const cur = sel.value;
   sel.replaceChildren(h('option', { value: '' }, 'Všechny typy'), ...S.types.map((t) => h('option', { value: t }, t)));
-  sel.value = S.types.includes(cur) ? cur : '';
+  // zvolený typ se pamatuje (i po zavření apky); dokud nejsou načtené typy, nic se nemaže
+  sel.value = S.types.includes(filterTyp) ? filterTyp : '';
 
   const total = S.items.reduce((a, i) => a + i.ks, 0);
   $('#totals').textContent = S.items.length + ' položek · ' + total + ' ks celkem';
@@ -850,6 +1029,91 @@ function renderList() {
       'Zobrazit dalších (' + (all.length - shown.length) + ')')));
   }
   listEl.replaceChildren(...out);
+}
+
+/* ---------------- přehled bedýnek ---------------- */
+
+// c -> [{ it, n }]; klíč 0 = kusy mimo bedýnky
+function crateContents() {
+  const m = { 0: [] };
+  S.items.forEach((it) => {
+    cratesOf(it).forEach((c) => { (m[c] = m[c] || []).push({ it, n: it.crates[c] }); });
+    const un = it.ks - cratesSum(it);
+    if (un > 0) m[0].push({ it, n: un });
+  });
+  return m;
+}
+
+function renderCrates() {
+  const m = crateContents();
+  const nums = Object.keys(m).map(Number).filter((c) => c > 0 && m[c].length).sort((a, b) => a - b);
+  const sum = (c) => m[c].reduce((a, x) => a + x.n, 0);
+  const inCrates = nums.reduce((a, c) => a + sum(c), 0);
+  $('#totals').textContent = nums.length + ' bedýnek · ' + inCrates + ' ks v bedýnkách' + (m[0].length ? ' · ' + sum(0) + ' ks bez bedýnky' : '');
+  const empty = Array.from({ length: S.maxCrate }, (_, i) => i + 1).filter((c) => !m[c] || !m[c].length);
+  const card = (c) => h('button', { class: 'crate-card' + (c === 0 ? ' none' : ''), onclick: () => openCrate(c) },
+    h('div', { class: 'cc-name' }, c === 0 ? 'Bez bedýnky' : crateLabel(c)),
+    h('div', { class: 'cc-ks' }, sum(c) + ' ks'),
+    h('div', { class: 'cc-sub' }, m[c].length + (m[c].length === 1 ? ' položka' : m[c].length < 5 ? ' položky' : ' položek')));
+  const out = [];
+  if (!nums.length && !m[0].length) out.push(h('div', { class: 'empty' }, 'Zatím není nic ve skladu.'));
+  else out.push(h('div', { class: 'crate-cards' }, nums.map(card), m[0].length ? card(0) : null));
+  if (nums.length && empty.length) out.push(h('div', { class: 'muted small', style: 'padding:12px' }, 'Prázdné bedýnky: ' + empty.map(crateLabel).join(', ')));
+  $('#list').replaceChildren(...out);
+}
+
+function openCrate(c) {
+  let sheet, moving = null;
+  const draw = () => {
+    const m = crateContents();
+    const rows = m[c] || [];
+    const total = rows.reduce((a, x) => a + x.n, 0);
+    if (moving) { drawMove(); return; }
+    const sorted = rows.slice().sort((a, b) => sortedItems([a.it, b.it])[0] === a.it ? -1 : 1);
+    sheet.replace([
+      h('h2', null, c === 0 ? 'Zboží bez bedýnky' : 'Bedýnka ' + crateLabel(c)),
+      h('div', { class: 'muted' }, total + ' ks · ' + rows.length + ' položek'),
+      h('div', { class: 'picker-list' }, sorted.length ? sorted.map((x) =>
+        h('div', { class: 'item', style: 'margin:0', onclick: () => openDetail(x.it.ean, { onClose: () => { if (sheet) draw(); } }) },
+          thumbEl(x.it, 160),
+          h('div', { class: 'main' },
+            h('div', { class: 'name' }, itemName(x.it)),
+            h('div', { class: 'sub' }, 'vel. ' + x.it.velikost + (x.it.mat ? ' · ' + x.it.mat : '') + ' · ' + x.it.ean + (x.it.ks !== x.n ? ' · celkem ' + x.it.ks + ' ks' : ''))),
+          h('div', { class: 'col' },
+            h('div', { class: 'badge' }, x.n),
+            h('button', { class: 'fixed secondary mini', onclick: (ev) => { ev.stopPropagation(); moving = x; draw(); } }, 'Přesunout')))
+      ) : h('div', { class: 'empty' }, 'Bedýnka je prázdná.')),
+      h('div', { class: 'actions' }, h('button', { class: 'secondary', onclick: () => sheet.close() }, 'Zavřít'))
+    ]);
+  };
+  const drawMove = () => {
+    const x = moving;
+    const cur = (crateContents()[c] || []).find((r) => r.it.ean === x.it.ean);
+    if (!cur) { moving = null; draw(); return; }
+    const qty = h('input', { type: 'number', inputmode: 'numeric', min: '1', max: String(cur.n), step: '1', value: String(cur.n) });
+    const go = async (to) => {
+      const n = Math.floor(Number(qty.value) || 0);
+      if (n < 1 || n > cur.n) { toast('Počet musí být 1 až ' + cur.n + '.', true); return; }
+      try {
+        const r = await api('moveCrate', { ean: x.it.ean, from: c, to, qty: n });
+        upsertItem(r.item);
+        toast('Přesunuto ' + n + ' ks → ' + (to ? crateLabel(to) : 'bez bedýnky'));
+        moving = null; draw();
+      } catch (e) { handleError(e); }
+    };
+    const grid = h('div', { class: 'crate-grid' }, Array.from({ length: S.maxCrate }, (_, i) => i + 1).filter((n) => n !== c).map((n) =>
+      h('button', { class: 'crate' + (x.it.crates[n] ? ' has' : ''), onclick: () => go(n) }, crateLabel(n), x.it.crates[n] ? h('small', null, '×' + x.it.crates[n]) : null)));
+    sheet.replace([
+      h('h2', null, 'Přesunout z ' + (c === 0 ? 'nezařazených' : crateLabel(c))),
+      h('div', { class: 'muted' }, itemName(x.it) + ' · vel. ' + x.it.velikost),
+      h('label', null, 'Kolik kusů (max. ' + cur.n + ')'), qty,
+      h('label', null, 'Do které bedýnky?'), grid,
+      c !== 0 ? h('button', { class: 'secondary wide', style: 'margin-top:10px', onclick: () => go(0) }, 'Bez bedýnky') : null,
+      h('button', { class: 'ghost wide', onclick: () => { moving = null; draw(); } }, 'Zpět')
+    ]);
+  };
+  sheet = openSheet([], { onClose: () => { if (view === 'list') renderList(); } });
+  draw();
 }
 
 // editor rozdělení po bedýnkách v detailu zboží
@@ -899,7 +1163,7 @@ function crateEditor(it, onSaved) {
   return box;
 }
 
-function openDetail(ean) {
+function openDetail(ean, opts) {
   let sheet;
   const find = () => S.items.find((x) => x.ean === ean);
   const draw = () => {
@@ -926,7 +1190,8 @@ function openDetail(ean) {
     const minus = h('button', { class: 'secondary', onclick: (ev) => adjust(-1, ev.currentTarget) }, '−');
     const plus = h('button', { onclick: (ev) => adjust(1, ev.currentTarget) }, '+');
     sheet.replace([
-      big ? h('img', { class: 'photo-prev', src: big, alt: '', referrerpolicy: 'no-referrer', onerror: (e) => { e.target.style.display = 'none'; } }) : null,
+      big ? h('img', { class: 'photo-prev zoomable', src: big, alt: '', referrerpolicy: 'no-referrer', onclick: () => openPhoto(it), onerror: (e) => { e.target.style.display = 'none'; } }) : null,
+      big ? h('div', { class: 'muted small', style: 'text-align:center;margin-top:4px' }, '🔍 Klepnutím otevřeš fotku ve velkém') : null,
       h('h2', { style: 'margin-top:12px' }, itemName(it)),
       h('dl', { class: 'kv' },
         h('dt', null, 'Velikost'), h('dd', null, it.velikost),
@@ -954,6 +1219,7 @@ function openDetail(ean) {
     const e = { photo: '', removePhoto: false };
     const typSel = h('select', null, S.types.map((t) => h('option', { value: t }, t)));
     typSel.value = it.typ;
+    const eanInp = h('input', { value: it.ean, autocomplete: 'off', inputmode: 'text' });
     const barva = h('input', { value: it.barva });
     const velSel = h('select', null, S.sizes.map((s) => h('option', { value: s }, s)));
     velSel.value = it.velikost;
@@ -972,9 +1238,10 @@ function openDetail(ean) {
     const errBox = h('div');
     sheet.replace([
       h('h2', null, 'Upravit zboží'),
-      h('div', { class: 'muted small' }, it.ean),
       prev, file,
       h('button', { class: 'secondary wide', style: 'margin-top:8px', onclick: () => file.click() }, '📷 Nová fotka'),
+      h('label', null, 'Kód (EAN)'), eanInp,
+      h('div', { class: 'muted small' }, 'Změní se jen kód. Stav, fotka a bedýnky zůstanou. Kód musí být nový.'),
       h('label', null, 'Typ'), typSel,
       S.mats.length ? [h('label', null, 'Materiál'), matSel] : null,
       h('label', null, 'Barva'), barva,
@@ -985,10 +1252,16 @@ function openDetail(ean) {
         h('button', { onclick: async (ev) => {
           const b = ev.currentTarget; b.disabled = true;
           try {
-            const payload = { ean, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, note: noteArea.value.trim(), photo: e.photo || undefined };
+            const newEan = eanInp.value.trim();
+            const payload = { ean, newEan: newEan || undefined, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, note: noteArea.value.trim(), photo: e.photo || undefined };
             if (S.mats.length) payload.mat = matSel.value;
             const r = await api('update', payload);
             S.types = r.types;
+            if (r.item.ean !== ean) {          // změnil se kód: přesunout záznam i náhled
+              S.items = S.items.filter((x) => x.ean !== ean);
+              if (thumbs[ean]) { thumbs[r.item.ean] = thumbs[ean]; delete thumbs[ean]; }
+              ean = r.item.ean;
+            }
             if (e.photo) thumbs[ean] = e.photo;
             upsertItem(r.item);
             toast('Uloženo.');
@@ -1015,7 +1288,7 @@ function openDetail(ean) {
     ]);
   };
 
-  sheet = openSheet([]);
+  sheet = openSheet([], opts && opts.onClose ? { onClose: opts.onClose } : undefined);
   draw();
 }
 
@@ -1158,7 +1431,32 @@ function init() {
   });
   const rerender = debounce(() => { listLimit = LIST_LIMIT; renderList(); }, 150);
   $('#search').addEventListener('input', rerender);
-  $('#filter-type').addEventListener('change', () => { listLimit = LIST_LIMIT; renderList(); });
+  $('#filter-type').addEventListener('change', () => {
+    filterTyp = $('#filter-type').value;
+    try { localStorage.setItem(LS_FILTER, filterTyp); } catch (e) { /* nic */ }
+    listLimit = LIST_LIMIT; renderList();
+  });
+  $('#list-seg').addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    listMode = b.dataset.lv;
+    try { localStorage.setItem(LS_LISTMODE, listMode); } catch (err) { /* nic */ }
+    renderList();
+  });
+  $('#btn-batch').addEventListener('click', pickBatchCrate);
+  $('#batch-end').addEventListener('click', endBatch);
+  $('#batch-undo').addEventListener('click', async () => {
+    if (!batch || !batch.stack.length) return;
+    const last = batch.stack[batch.stack.length - 1];
+    const btn = $('#batch-undo'); btn.disabled = true;
+    try {
+      const r = await api('scan', { ean: last.ean, delta: -1, qty: last.qty, crate: batch.crate });
+      if (r.blocked) throw new Error(r.note || 'Nelze vrátit.');
+      const it = upsertItem(r.item);
+      batch.stack.pop(); batch.count -= last.qty;
+      toast('Vráceno: −' + last.qty + ' · ' + itemName(it) + ' ' + it.velikost);
+    } catch (e) { handleError(e); }
+    updateBatchBar();
+  });
   $('#btn-refresh').addEventListener('click', async () => { if (await loadState()) toast('Obnoveno.'); });
   $('#btn-export').addEventListener('click', doExport);
   document.addEventListener('visibilitychange', () => { kickScanner(); if (!document.hidden && view === 'scan') refreshIfStale(); });
