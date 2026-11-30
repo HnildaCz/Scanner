@@ -1173,7 +1173,7 @@ function startWizard(o) {
 
   function stepPhoto() {
     const file = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
-    const prev = h('img', { class: 'photo-prev', alt: '' });
+    const prev = h('img', { class: 'photo-prev', alt: '', referrerpolicy: 'no-referrer' });
     const shown = () => w.photo || (w.photoId ? w.fromThumb : '');
     const msgEl = h('div', { class: 'muted', style: 'margin:8px 0' });
     const refresh = () => {
@@ -1198,7 +1198,7 @@ function startWizard(o) {
     const extra = (n, label, labelCap) => {
       const k = n === 2 ? 'photo2' : 'photo3', kid = k + 'Id', kth = n === 2 ? 'fromThumb2' : 'fromThumb3';
       const f = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
-      const pv = h('img', { class: 'photo-prev', alt: '' });
+      const pv = h('img', { class: 'photo-prev', alt: '', referrerpolicy: 'no-referrer' });
       const mg = h('div', { class: 'muted small', style: 'margin:6px 0' });
       const b = h('button', { class: 'secondary wide', type: 'button', onclick: () => f.click() });
       const d = h('button', { class: 'ghost wide', type: 'button', onclick: () => { w[k] = ''; w[kid] = ''; rf(); } }, 'Odebrat fotku (' + label + ')');
@@ -1243,7 +1243,7 @@ function startWizard(o) {
     const qtyInp = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: String(w.qty) });
     qtyInp.addEventListener('input', () => { w.qty = Math.min(10000, Math.max(1, Math.floor(Number(qtyInp.value) || 1))); });
     return [
-      u ? h('img', { class: 'photo-prev', src: u, alt: '' }) : null,
+      u ? h('img', { class: 'photo-prev', src: u, alt: '', referrerpolicy: 'no-referrer' }) : null,
       h('dl', { class: 'kv' },
         h('dt', null, 'Typ'), h('dd', null, w.typ + (w.newType ? ' (nový)' : '')),
         w.mat ? [h('dt', null, 'Materiál'), h('dd', null, w.mat)] : null,
@@ -1646,7 +1646,7 @@ function openDetail(ean, opts) {
     const matSel = h('select', null, h('option', { value: '' }, '— bez materiálu —'), S.mats.map((m) => h('option', { value: m }, m)));
     matSel.value = S.mats.includes(it.mat) ? it.mat : '';
     const noteArea = h('textarea', { maxlength: '500', placeholder: 'Poznámka k tomuto zboží' }, it.note || '');
-    const prev = h('img', { class: 'photo-prev', alt: '', style: 'display:none' });
+    const prev = h('img', { class: 'photo-prev', alt: '', style: 'display:none', referrerpolicy: 'no-referrer' });
     const showPrev = () => { const u = e.photo || (e.removePhoto ? '' : thumbUrl(it, 800)); prev.style.display = u ? 'block' : 'none'; if (u) prev.src = u; };
     showPrev();
     const file = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
@@ -1657,7 +1657,7 @@ function openDetail(ean, opts) {
     });
     const extra = (n, label) => {
       const k = 'photo' + n, rk = 'removePhoto' + n, tu = n === 2 ? thumbUrl2 : thumbUrl3;
-      const pv = h('img', { class: 'photo-prev', alt: '', style: 'display:none' });
+      const pv = h('img', { class: 'photo-prev', alt: '', style: 'display:none', referrerpolicy: 'no-referrer' });
       const f = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
       const b = h('button', { class: 'secondary wide', style: 'margin-top:8px', type: 'button', onclick: () => f.click() });
       const d = h('button', { class: 'ghost wide', type: 'button', onclick: () => { e[k] = ''; e[rk] = true; sp(); } }, 'Odebrat fotku (' + label + ')');
@@ -1844,7 +1844,42 @@ function boot() {
   loadState(true);
 }
 
+/* ---------------- číselná pole s tlačítky − / + ---------------- */
+
+// Každé <input type=number> se po vložení do stránky obalí tlačítky − a +. Jde dál psát číslo ručně.
+function wrapNumber(inp) {
+  if (inp.dataset.stepped || !inp.parentNode) return;
+  inp.dataset.stepped = '1';
+  const get = () => (inp.value === '' ? NaN : Number(inp.value));
+  const bump = (d) => {
+    const min = inp.min === '' ? -Infinity : Number(inp.min), max = inp.max === '' ? Infinity : Number(inp.max);
+    let v = get();
+    if (!isFinite(v)) v = d > 0 ? (isFinite(min) ? min - 1 : 0) : (isFinite(min) ? min + 1 : 0);
+    v = Math.min(max, Math.max(min, Math.round(v) + d));
+    inp.value = String(v);
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const mk = (txt, d, label) => h('button', { type: 'button', class: 'secondary numbtn', 'aria-label': label, tabindex: '-1', onclick: () => bump(d) }, txt);
+  const wrap = h('span', { class: 'numstep' });
+  const mw = parseInt(inp.style.maxWidth, 10);
+  if (mw) { wrap.style.maxWidth = (mw + 100) + 'px'; inp.style.maxWidth = ''; }
+  inp.parentNode.insertBefore(wrap, inp);
+  wrap.append(mk('−', -1, 'Méně'), inp, mk('+', 1, 'Více'));
+}
+
+function watchNumbers() {
+  const scan = (root) => {
+    if (root.nodeType !== 1) return;
+    if (root.matches && root.matches('input[type=number]')) wrapNumber(root);
+    root.querySelectorAll && root.querySelectorAll('input[type=number]').forEach(wrapNumber);
+  };
+  new MutationObserver((muts) => muts.forEach((m) => m.addedNodes.forEach(scan))).observe(document.body, { childList: true, subtree: true });
+  scan(document.body);
+}
+
 function init() {
+  watchNumbers();
   parseHashCfg();
 
   document.querySelectorAll('#nav button').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));

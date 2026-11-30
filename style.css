@@ -181,3 +181,8 @@ button.mini { min-height: 34px; padding: 4px 10px; font-size: 13px; }
 .photo-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(30%, 1fr)); gap: 8px; }
 .photo-pair .photo-prev { margin: 0; }
 .photo-pair .cap { text-align: center; font-size: 12px; color: #6b7280; margin-top: 2px; }
+.numstep { display: inline-flex; align-items: stretch; gap: 6px; width: 100%; }
+.numstep input { flex: 1; min-width: 0; text-align: center; -moz-appearance: textfield; appearance: textfield; }
+.numstep input::-webkit-outer-spin-button, .numstep input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.numbtn { flex: none; width: 46px; min-height: 46px; padding: 0; font-size: 22px; line-height: 1; border-radius: 12px; }
+.row > .numstep { flex: 1; }
