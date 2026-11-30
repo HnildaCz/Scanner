@@ -83,7 +83,7 @@ function persist() {
 
 /* ---------------- API ---------------- */
 
-async function api(action, data) {
+async function rawApi(action, data) {
   if (!cfg) throw new Error('Apka není připojená.');
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 60000);
@@ -110,6 +110,88 @@ async function api(action, data) {
   }
 }
 
+// Běžné volání čeká, až doběhnou zápisy na pozadí (aby se nepředbíhaly).
+async function api(action, data) {
+  await opQueue;
+  return rawApi(action, data);
+}
+
+/* ---------------- zápisy na pozadí (okamžitá odezva) ---------------- */
+
+let opQueue = Promise.resolve();
+let opPending = 0;
+
+function updateSync() {
+  const el = $('#syncpill');
+  if (!el) return;
+  el.hidden = opPending === 0;
+  el.textContent = '⏳ Ukládám… (' + opPending + ')';
+}
+
+function newRid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+
+// Zápisy jdou na server jeden po druhém. Při výpadku sítě se opakují (server díky rid nic neprovede dvakrát).
+function enqueue(action, data) {
+  opPending++; updateSync();
+  const payload = Object.assign({}, data, { rid: newRid() });
+  const job = opQueue.then(async () => {
+    for (let attempt = 0; ; attempt++) {
+      try { return await rawApi(action, payload); } catch (e) {
+        if (e.code || attempt >= 4) throw e;           // odpověď serveru (chyba) se neopakuje
+        await sleep(1500 * (attempt + 1));
+      }
+    }
+  });
+  const done = job.finally(() => { opPending--; updateSync(); });
+  opQueue = done.catch(() => {});
+  return done;
+}
+
+// po chybě zápisu se načte skutečný stav ze serveru, aby se apka nerozešla s tabulkou
+function resync() { opQueue = opQueue.then(() => loadState(true, true)).catch(() => {}); }
+function opFail(e) { handleError(e); resync(); }
+// odpověď serveru se zapíše do apky jen tehdy, když už nečekají další změny (jinak by přepsala novější stav)
+function settle(item) { if (opPending === 0 && item) upsertItem(item); }
+function settlePacks(list) {
+  if (opPending !== 0 || !list) return;
+  S.packs = normState({ packs: list }).packs;
+  persist();
+  if (view === 'packs') renderPacks();
+}
+window.addEventListener('beforeunload', (e) => { if (opPending > 0) { e.preventDefault(); e.returnValue = ''; } });
+
+// místní (okamžitá) změna zboží
+function applyLocal(ean, delta, crate, qty) {
+  const base = S.items.find((x) => x.ean === ean);
+  if (!base) return null;
+  const it = Object.assign({}, base, { crates: Object.assign({}, base.crates) });
+  qty = qty || 1;
+  it.ks = Math.max(0, it.ks + delta * qty);
+  if (crate) it.crates[crate] = Math.max(0, (it.crates[crate] || 0) + delta * qty);
+  return upsertItem(it);
+}
+
+function applyMove(ean, from, to, qty) {
+  const base = S.items.find((x) => x.ean === ean);
+  if (!base) return null;
+  const it = Object.assign({}, base, { crates: Object.assign({}, base.crates) });
+  if (from) it.crates[from] = Math.max(0, (it.crates[from] || 0) - qty);
+  if (to) it.crates[to] = (it.crates[to] || 0) + qty;
+  return upsertItem(it);
+}
+
+function packDelta(name, d) {
+  const p = S.packs.find((x) => x.name === name);
+  if (p) { p.qty = Math.max(0, p.qty + d); persist(); if (view === 'packs') renderPacks(); }
+}
+
+// podobné zboží podle kódu (stejný kód bez posledních dvou číslic), stejně jako na serveru
+function localSimilar(ean) {
+  if (!/^\d{8,14}$/.test(ean)) return [];
+  const prefix = ean.slice(0, ean.length - 2);
+  return S.items.filter((it) => it.ean !== ean && it.ean.length === ean.length && /^\d+$/.test(it.ean) && it.ean.indexOf(prefix) === 0);
+}
+
 function setBusy(d) {
   busy += d;
   $('#loadbar').hidden = busy <= 0;
@@ -126,9 +208,10 @@ function handleError(e) {
   toast((e && e.message) || 'Něco se nepovedlo.', true);
 }
 
-async function loadState(silent) {
+async function loadState(silent, force) {
+  if (!force && silent && opPending > 0) return false;
   try {
-    const r = await api('state');
+    const r = force ? await rawApi('state') : await api('state');
     S = normState(r.state);
     lastLoad = Date.now();
     persist();
@@ -270,12 +353,31 @@ function camMsg(text) {
   m.hidden = !text;
 }
 
+// Kamera běží jen po klepnutí na „Spustit sken“ a po chvíli bez skenování se sama vypne (šetří baterii i zahřívání).
+let camEnabled = false;
+let lastActivity = 0;
+const IDLE_MS = 15000, IDLE_BATCH_MS = 30000;
+
 function scannerShouldRun() {
-  return view === 'scan' && overlays === 0 && !document.hidden && cfg && cfg.pin;
+  return camEnabled && view === 'scan' && overlays === 0 && !document.hidden && cfg && cfg.pin;
+}
+
+function updateCamUI() {
+  const b = $('#cam-start');
+  if (b) b.hidden = !!stream || camStarting || view !== 'scan' || !cfg || !cfg.pin;
 }
 
 function kickScanner() {
-  if (scannerShouldRun()) startCamera(); else stopCamera();
+  if (view !== 'scan' || document.hidden) camEnabled = false;   // po odchodu ze skeneru je nutné kameru znovu spustit
+  if (scannerShouldRun()) { lastActivity = Date.now(); startCamera(); } else stopCamera();
+  updateCamUI();
+}
+
+function idleStop() {
+  camEnabled = false;
+  stopCamera();
+  updateCamUI();
+  toast('Kamera se vypnula (nečinnost). Klepni na Spustit sken.');
 }
 
 // Čte se jen oblast uvnitř rámečku na obrazovce (méně pixelů = rychlejší, a nečtou se sousední štítky v bedně).
@@ -348,10 +450,12 @@ async function startCamera() {
     tuneTrack();
     scanLoop(++loopRun);
   } catch (e) {
+    camEnabled = false;
     stopCamera();
     camMsg(cameraErrorText(e));
   } finally {
     camStarting = false;
+    updateCamUI();
   }
 }
 
@@ -399,7 +503,9 @@ function nextFrame(video) {
 async function scanLoop(id) {
   const video = $('#video');
   while (id === loopRun && stream) {
-    if (paused || video.readyState < 2 || !video.videoWidth) { await sleep(80); continue; }
+    if (paused || overlays > 0) { lastActivity = Date.now(); await sleep(80); continue; }
+    if (Date.now() - lastActivity > (batch ? IDLE_BATCH_MS : IDLE_MS)) { idleStop(); return; }
+    if (video.readyState < 2 || !video.videoWidth) { await sleep(80); continue; }
     let code = null;
     const canvas = grabRoi(video);
     try {
@@ -425,6 +531,7 @@ function onCode(raw) {
   if (paused || overlays > 0 || view !== 'scan') return;
   const code = String(raw || '').trim();
   if (!code) return;
+  lastActivity = Date.now();
   const now = Date.now();
   if (code === lastCode && now - lastCodeAt < 2500) return;
   lastCode = code; lastCodeAt = now;
@@ -451,6 +558,12 @@ async function handleCode(ean, delta) {
   try {
     if (batch && delta === 1) { await batchScan(ean); return; }
     const local = S.items.find((x) => x.ean === ean);
+    // seznam zboží je v apce kompletní, takže neznámý kód poznáme hned (bez čekání na server)
+    if (!local && lastLoad > 0) {
+      if (delta === -1) { toast('Zboží s kódem ' + ean + ' neexistuje – nelze vydat.', true); paused = false; return; }
+      showUnknown(ean, localSimilar(ean).map((x) => Object.assign({ mat: '', note: '', crates: {} }, x)));
+      return;
+    }
     const last = Number(localStorage.getItem(LS_CRATE)) || 0;
     let crate = 0;
     if (delta === 1) {
@@ -463,6 +576,14 @@ async function handleCode(ean, delta) {
         if (c === null) { paused = false; return; }  // zrušeno
         crate = c;
       } else crate = a;
+    }
+    if (local && !(delta === -1 && local.ks < 1)) {
+      // okamžitá odezva: změna se zobrazí hned, na server jde na pozadí
+      const upd = applyLocal(ean, delta, crate, 1);
+      if (crate && delta === 1) localStorage.setItem(LS_CRATE, String(crate));
+      const pending = enqueue('scan', { ean, delta, crate: crate || undefined });
+      showResult(upd, delta, { crate, pending });
+      return;
     }
     const r = await api('scan', { ean, delta, crate: crate || undefined });
     if (r.found) {
@@ -523,6 +644,7 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
   let done = o.blocked ? 0 : 1;               // kolik kusů tímto oknem přibylo/ubylo
   let logRows = o.logRow ? [o.logRow] : [];    // řádky v Pohybech (kvůli doplnění ceny / zrušení výdeje)
   let savedPrice = null;                       // cena za 1 ks zadaná při výdeji
+  let pack = null;                             // uložený obal { name, qty }
   const timerBar = h('i');
   const ksEl = h('div', { class: 'ks' }, it.ks + ' ks');
   const deltaEl = h('div', { class: 'delta' + (out ? ' out' : '') }, o.blocked ? 'beze změny' : (out ? '−1 vydáno' : '+1 přijato'));
@@ -530,6 +652,24 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
   let timer = null;
   let sheet;
   const stopTimer = () => { clearTimeout(timer); timerBar.classList.remove('run'); };
+
+  // Změna se v okně ukáže hned; server ji dostane na pozadí. `ready` = první zápis na server doběhl
+  // (pak známe řádky v Pohybech, které potřebuje cena, obal a vrácení zpět).
+  let ready = Promise.resolve(true);
+  const track = (p) => { ready = Promise.all([ready, p]).then(([ok]) => ok); };
+  const withRows = (fn) => { ready.then((ok) => { if (ok) fn(); }); };
+  if (o.pending) {
+    ready = o.pending.then((r) => {
+      if (r.blocked) { toast(r.note || 'Nelze odečíst.', true); upsertItem(r.item); if (sheet) sheet.close(); return false; }
+      logRows = r.logRow ? [r.logRow] : [];
+      settle(r.item);
+      it = S.items.find((x) => x.ean === it.ean) || it;
+      ksEl.textContent = it.ks + ' ks';
+      renderCrate();
+      return true;
+    }, (e) => { opFail(e); if (sheet) sheet.close(); return false; });
+  }
+
   // bedýnka: zobrazení a změna (přesun kusu) přímo v tomto okně
   const crateRow = h('div', { class: 'crate-row' });
   const renderCrate = () => {
@@ -545,15 +685,15 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
     const nums = out ? cratesOf(it).filter((c) => c !== o.crate)
       : Array.from({ length: S.maxCrate }, (_, i) => i + 1).filter((c) => c !== o.crate);
     const noneOk = o.crate !== 0 && (!out || unassigned > 0);
-    const apply = async (c) => {
-      try {
-        // příjem: kus se přesune z aktuální bedýnky do vybrané; výdej: kus se „vezme“ z jiné bedýnky
-        const r = await api('moveCrate', { ean: it.ean, from: out ? c : o.crate, to: out ? o.crate : c, qty: Math.max(1, done) });
-        it = upsertItem(r.item);
-        o.crate = c;
-        if (c && !out) localStorage.setItem(LS_CRATE, String(c));
-        renderCrate();
-      } catch (e) { handleError(e); renderCrate(); }
+    const apply = (c) => {
+      // příjem: kus se přesune z aktuální bedýnky do vybrané; výdej: kus se „vezme“ z jiné bedýnky
+      const from = out ? c : o.crate, to = out ? o.crate : c, qty = Math.max(1, done);
+      if (from && (it.crates[from] || 0) < qty) { toast('V bedýnce ' + crateLabel(from) + ' není dost kusů.', true); renderCrate(); return; }
+      it = applyMove(it.ean, from, to, qty);
+      o.crate = c;
+      if (c && !out) localStorage.setItem(LS_CRATE, String(c));
+      renderCrate();
+      enqueue('moveCrate', { ean: it.ean, from, to, qty }).then((r) => settle(r.item)).catch(opFail);
     };
     const grid = h('div', { class: 'crate-grid', style: 'margin-top:8px' }, nums.map((c) =>
       h('button', { class: 'crate' + (it.crates[c] ? ' has' : ''), onclick: () => apply(c) }, crateLabel(c), it.crates[c] ? h('small', null, '×' + it.crates[c]) : null)));
@@ -563,50 +703,60 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
       noneOk ? h('button', { class: 'secondary wide', style: 'margin-top:8px', onclick: () => apply(0) }, 'Bez bedýnky') : null,
       h('button', { class: 'ghost wide', onclick: renderCrate }, 'Zrušit'));
   };
+
   // další kusy najednou (stejné zboží, stejná bedýnka)
   const moreInp = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: '1', style: 'max-width:90px' });
-  const moreBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: async (ev) => {
-    const b = ev.currentTarget; stopTimer();
+  const moreBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: () => {
+    stopTimer();
     const n = Math.max(1, Math.floor(Number(moreInp.value) || 1));
-    b.disabled = true;
-    try {
-      const r = await api('scan', { ean: it.ean, delta: out ? -1 : 1, qty: n, crate: o.crate || undefined, price: out && savedPrice !== null ? savedPrice : undefined });
-      if (r.blocked) { toast(r.note || 'Nelze odečíst.', true); b.disabled = false; return; }
-      if (r.logRow) logRows.push(r.logRow);
-      it = upsertItem(r.item);
-      done += n;
-      if (o.crate && !out) localStorage.setItem(LS_CRATE, String(o.crate));
-      ksEl.textContent = it.ks + ' ks';
-      deltaEl.textContent = (out ? '−' : '+') + done + (out ? ' vydáno' : ' přijato');
-      moreInp.value = '1';
-      renderCrate();
-      b.disabled = false;
-    } catch (e) { handleError(e); b.disabled = false; }
+    if (out && it.ks < n) { toast('Skladem je jen ' + it.ks + ' ks.', true); return; }
+    if (out && o.crate && (it.crates[o.crate] || 0) < n) { toast('V bedýnce ' + crateLabel(o.crate) + ' není dost kusů. Změň bedýnku.', true); return; }
+    if (out && !o.crate && it.ks - cratesSum(it) < n) { toast('Tolik kusů mimo bedýnky není. Změň bedýnku.', true); return; }
+    it = applyLocal(it.ean, out ? -1 : 1, o.crate, n);
+    done += n;
+    if (o.crate && !out) localStorage.setItem(LS_CRATE, String(o.crate));
+    ksEl.textContent = it.ks + ' ks';
+    deltaEl.textContent = (out ? '−' : '+') + done + (out ? ' vydáno' : ' přijato');
+    moreInp.value = '1';
+    renderCrate();
+    const p = enqueue('scan', { ean: it.ean, delta: out ? -1 : 1, qty: n, crate: o.crate || undefined, price: out && savedPrice !== null ? savedPrice : undefined })
+      .then((r) => {
+        if (r.blocked) { toast(r.note || 'Nelze odečíst.', true); resync(); return; }
+        if (r.logRow) logRows.push(r.logRow);
+        settle(r.item);
+      }).catch(opFail);
+    track(p);
   } }, out ? 'Odečíst' : 'Přidat');
   const moreRow = o.blocked ? null : h('div', null,
     h('div', { class: 'muted small', style: 'margin-top:12px' }, out ? 'Odečíst další kusy:' : 'Přidat další kusy (stejné zboží):'),
     h('div', { class: 'row', style: 'margin-top:6px' }, moreInp, moreBtn));
+
   // cena za 1 ks při výdeji (nepovinná, ukládá se do listu Pohyby)
   const priceInp = h('input', { inputmode: 'decimal', autocomplete: 'off', placeholder: 'Kč za 1 ks', style: 'max-width:140px' });
   const priceMsg = h('div');
-  const priceBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: async (ev) => {
-    const b = ev.currentTarget; stopTimer();
+  const priceBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: () => {
+    stopTimer();
+    if (!done) { toast('Výdej je vrácený, cena se neukládá.', true); return; }
     const raw = priceInp.value.trim();
-    if (!logRows.length) { toast('Výdej už je vrácený, cena se neukládá.', true); return; }
-    b.disabled = true;
-    try {
-      const r = await api('setPrice', { ean: it.ean, rows: logRows, price: raw });
-      savedPrice = r.price === null ? null : r.price;
-      priceMsg.replaceChildren(h('div', { class: 'okbox' }, savedPrice === null ? 'Cena odstraněna.'
-        : 'Cena uložena: ' + savedPrice + ' Kč/ks' + (done > 1 ? ' (celkem ' + Math.round(savedPrice * done * 100) / 100 + ' Kč)' : '')));
-    } catch (e) { handleError(e); }
-    b.disabled = false;
+    let val = null;
+    if (raw !== '') {
+      val = Number(raw.replace(/\s+/g, '').replace(',', '.'));
+      if (!isFinite(val) || val < 0 || val > 10000000) { toast('Cena musí být číslo od 0 do 10 000 000.', true); return; }
+      val = Math.round(val * 100) / 100;
+    }
+    savedPrice = val;
+    priceMsg.replaceChildren(h('div', { class: 'okbox' }, val === null ? 'Cena odstraněna.'
+      : 'Cena uložena: ' + val + ' Kč/ks' + (done > 1 ? ' (celkem ' + Math.round(val * done * 100) / 100 + ' Kč)' : '')));
+    withRows(() => {
+      if (!logRows.length) return;
+      enqueue('setPrice', { ean: it.ean, rows: logRows.slice(), price: raw }).catch(opFail);
+    });
   } }, 'Uložit cenu');
   const priceRow = out && !o.blocked ? h('div', null,
     h('div', { class: 'muted small', style: 'margin-top:12px' }, 'Prodejní cena (nepovinné):'),
     h('div', { class: 'row', style: 'margin-top:6px' }, priceInp, priceBtn), priceMsg) : null;
+
   // obal použitý při výdeji (nepovinný; sníží zásobu obalů)
-  let packSaved = false;
   const packSel = h('select', { style: 'flex:2' });
   const packQty = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: '1', style: 'max-width:80px' });
   const packMsg = h('div');
@@ -617,23 +767,31 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
     packSel.value = S.packs.some((p) => p.name === cur) ? cur : '';
   };
   fillPackSel();
-  const applyPacks = (list) => { if (list) { S.packs = normState({ packs: list }).packs; persist(); } fillPackSel(); if (view === 'packs') renderPacks(); };
-  const packBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: async (ev) => {
-    const b = ev.currentTarget; stopTimer();
-    if (!logRows.length) { toast('Výdej už je vrácený, obal se neukládá.', true); return; }
-    b.disabled = true;
-    try {
-      const n = Math.max(1, Math.floor(Number(packQty.value) || 1));
-      const r = await api('setPack', { ean: it.ean, rows: logRows, pack: packSel.value, qty: n });
-      applyPacks(r.packs);
-      packMsg.replaceChildren(h('div', { class: 'okbox' }, r.pack ? 'Obal ' + r.pack + ' × ' + r.qty + ' (zásoba snížena).' : 'Obal odstraněn, zásoba vrácena.'));
-      packSaved = !!r.pack;
-    } catch (e) { handleError(e); }
-    b.disabled = false;
+  const refreshPacks = () => { fillPackSel(); if (view === 'packs') renderPacks(); };
+  const packBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: () => {
+    stopTimer();
+    if (!done) { toast('Výdej je vrácený, obal se neukládá.', true); return; }
+    const name = packSel.value;
+    const n = Math.max(1, Math.floor(Number(packQty.value) || 1));
+    if (name) {
+      const p = S.packs.find((x) => x.name === name);
+      const avail = p ? p.qty + (pack && pack.name === name ? pack.qty : 0) : 0;
+      if (!p || n > avail) { toast('Obalů ' + name + ' je skladem jen ' + avail + '.', true); return; }
+    }
+    if (pack) packDelta(pack.name, pack.qty);           // dřívější obal se vrátí do zásoby
+    if (name) packDelta(name, -n);
+    pack = name ? { name, qty: n } : null;
+    refreshPacks();
+    packMsg.replaceChildren(h('div', { class: 'okbox' }, name ? 'Obal ' + name + ' × ' + n + ' (zásoba snížena).' : 'Obal odstraněn, zásoba vrácena.'));
+    withRows(() => {
+      if (!logRows.length) return;
+      enqueue('setPack', { ean: it.ean, rows: logRows.slice(), pack: name, qty: n }).then((r) => { settlePacks(r.packs); fillPackSel(); }).catch(opFail);
+    });
   } }, 'Uložit obal');
   const packRow = out && !o.blocked && S.packs.length ? h('div', null,
     h('div', { class: 'muted small', style: 'margin-top:12px' }, 'Obal (nepovinné, počet obalů výchozí 1):'),
     h('div', { class: 'row', style: 'margin-top:6px' }, packSel, packQty, packBtn), packMsg) : null;
+
   const resThumb = thumbEl(it, 160);
   if (it.foto || thumbs[it.ean]) { resThumb.style.cursor = 'zoom-in'; resThumb.addEventListener('click', () => openPhoto(it)); }
   const body = [
@@ -655,19 +813,29 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
     h('div', { class: 'actions two' },
       h('button', {
         class: 'secondary', disabled: !!o.blocked,
-        onclick: async (ev) => {
+        onclick: (ev) => {
           stopTimer();
-          const b = ev.currentTarget; b.disabled = true;
-          try {
-            const r = await api('scan', { ean: it.ean, delta: -delta, qty: Math.max(1, done), crate: o.crate || undefined, cancelRows: out && logRows.length ? logRows : undefined });
-            const u = upsertItem(r.item);
-            if (r.packs) applyPacks(r.packs);
-            done = 0; logRows = [];
-            if (packSaved) { packMsg.replaceChildren(h('div', { class: 'okbox' }, 'Obal vrácen do zásoby.')); packSaved = false; }
-            ksEl.textContent = u.ks + ' ks';
-            deltaEl.textContent = 'vráceno zpět';
-            msg.replaceChildren(h('div', { class: 'okbox' }, 'Poslední změna vrácena.'));
-          } catch (e) { handleError(e); b.disabled = false; }
+          ev.currentTarget.disabled = true;
+          const qty = Math.max(1, done);
+          it = applyLocal(it.ean, -delta, o.crate, qty);
+          if (pack) {                                    // obal se vrací do zásoby
+            packDelta(pack.name, pack.qty); pack = null; refreshPacks();
+            packMsg.replaceChildren(h('div', { class: 'okbox' }, 'Obal vrácen do zásoby.'));
+          }
+          done = 0;
+          ksEl.textContent = it.ks + ' ks';
+          deltaEl.textContent = 'vráceno zpět';
+          msg.replaceChildren(h('div', { class: 'okbox' }, 'Poslední změna vrácena.'));
+          renderCrate();
+          withRows(() => {
+            const rows = logRows.slice(); logRows = [];
+            enqueue('scan', { ean: it.ean, delta: -delta, qty, crate: o.crate || undefined, cancelRows: out && rows.length ? rows : undefined })
+              .then((r) => {
+                if (r.blocked) { toast(r.note || 'Vrácení se nepovedlo.', true); resync(); return; }
+                settle(r.item);
+                settlePacks(r.packs);
+              }).catch(opFail);
+          });
         }
       }, 'Vrátit zpět'),
       h('button', { onclick: () => sheet.close() }, 'Skenovat dál'))
@@ -731,6 +899,24 @@ function updateBatchBar() {
 
 async function batchScan(ean) {
   const qty = batchQty();
+  const local = S.items.find((x) => x.ean === ean);
+  if (local) {
+    // okamžitá odezva: kus se přičte hned, na server jde na pozadí
+    const it = applyLocal(ean, 1, batch.crate, qty);
+    batch.count += qty;
+    batch.stack.push({ ean, qty });
+    $('#batch-qty').value = '1';
+    updateBatchBar();
+    toast('+' + qty + ' · ' + itemName(it) + ' ' + it.velikost + ' → ' + crateLabel(batch.crate) + ' (' + (it.crates[batch.crate] || 0) + ' ks)');
+    paused = false;
+    enqueue('scan', { ean, delta: 1, qty, crate: batch.crate }).then((r) => settle(r.item)).catch(opFail);
+    return;
+  }
+  if (lastLoad > 0) {                                   // neznámý kód poznáme hned
+    pendingQty = qty;
+    showUnknown(ean, localSimilar(ean).map((x) => Object.assign({ mat: '', note: '', crates: {} }, x)));
+    return;
+  }
   const r = await api('scan', { ean, delta: 1, qty, crate: batch.crate });
   if (r.found) {
     const it = upsertItem(r.item);
@@ -851,6 +1037,12 @@ function knownColors() {
   return [...m.entries()].map(([k, e]) => ({
     key: k, n: e.n, label: Object.keys(e.forms).sort((a, b) => e.forms[b] - e.forms[a])[0]
   })).sort((a, b) => b.n - a.n || CZ.compare(a.label, b.label));
+}
+
+function nextLocalCode() {
+  let max = 0;
+  S.items.forEach((it) => { const m = /^BEZ-(\d+)$/.exec(it.ean); if (m) max = Math.max(max, Number(m[1])); });
+  return 'BEZ-' + ('0000' + (max + 1)).slice(-4);
 }
 
 function startWizard(o) {
@@ -1003,28 +1195,35 @@ function startWizard(o) {
         h('dt', null, 'Skladem'), h('dd', null, h('div', { class: 'row' }, qtyInp, h('span', { class: 'fixed' }, 'ks')))),
       h('label', null, 'Bedýnka (nepovinné)'), crateSel,
       h('label', null, 'Poznámka (nepovinné)'), noteArea,
-      nav(async (ev) => {
-        const btn = ev.currentTarget; btn.disabled = true;
-        try {
-          const r = await api('create', {
-            ean: w.ean, noCode: w.noCode, typ: w.typ, mat: w.mat, barva: w.barva, velikost: w.velikost,
-            note: w.note.trim(), crate: w.crate || undefined, ks: w.qty,
-            photo: w.photo || undefined, photoId: !w.photo && w.photoId ? w.photoId : undefined
-          });
-          S.types = r.types;
-          const it = Object.assign({}, r.item);
-          if (w.photo) { thumbs[it.ean] = w.photo; }
-          if (w.crate) localStorage.setItem(LS_CRATE, String(w.crate));
-          upsertItem(it);
-          toast('Založeno: ' + itemName(it) + ', ' + it.velikost + ' (' + it.ks + ' ks)');
-          if (batch && w.crate === batch.crate) { batch.count += it.ks; updateBatchBar(); }
-          sheet.close();
-        } catch (e) {
-          btn.disabled = false;
-          err = e.message || 'Založení se nepovedlo.';
-          if (e.code === 'AUTH') { sheet.close(); handleError(e); return; }
-          draw();
-        }
+      nav((ev) => {
+        // okamžitá odezva: zboží se v apce založí hned, fotka a data jdou na server na pozadí
+        const code = w.noCode ? nextLocalCode() : w.ean;
+        if (S.items.some((x) => x.ean === code)) { err = 'Zboží s kódem ' + code + ' už existuje.'; draw(); return; }
+        const payload = {
+          ean: w.ean, noCode: w.noCode, typ: w.typ, mat: w.mat, barva: w.barva, velikost: w.velikost,
+          note: w.note.trim(), crate: w.crate || undefined, ks: w.qty,
+          photo: w.photo || undefined, photoId: !w.photo && w.photoId ? w.photoId : undefined
+        };
+        if (!S.types.includes(w.typ)) S.types.push(w.typ);
+        if (w.photo) thumbs[code] = w.photo;
+        if (w.crate) localStorage.setItem(LS_CRATE, String(w.crate));
+        const it = upsertItem({ ean: code, typ: w.typ, mat: w.mat, barva: w.barva, velikost: w.velikost, ks: w.qty,
+          crates: w.crate ? { [w.crate]: w.qty } : {}, note: w.note.trim(), foto: !w.photo && w.photoId ? w.photoId : '', updated: '' });
+        toast('Založeno: ' + itemName(it) + ', ' + it.velikost + ' (' + it.ks + ' ks)');
+        if (batch && w.crate === batch.crate) { batch.count += it.ks; updateBatchBar(); }
+        sheet.close();
+        enqueue('create', payload).then((r) => {
+          if (r.types) S.types = r.types;
+          if (r.item.ean !== code) {                     // server přidělil jiný interní kód
+            if (thumbs[code]) { thumbs[r.item.ean] = thumbs[code]; delete thumbs[code]; }
+            removeItem(code); upsertItem(r.item);
+          } else if (opPending === 0) upsertItem(r.item);
+          else upsertItem({ ean: code, foto: r.item.foto, updated: r.item.updated });
+        }).catch((e) => {
+          removeItem(code); delete thumbs[code];
+          toast('Zboží ' + itemName(it) + ' (' + it.velikost + ') se nepodařilo uložit: ' + ((e && e.message) || 'chyba') + ' Založ ho prosím znovu.', true);
+          resync();
+        });
       }, 'Založit')
     ];
   }
@@ -1114,24 +1313,20 @@ function renderPacks() {
     h('div', { style: 'padding:8px 16px 24px' }, h('button', { class: 'secondary wide', onclick: packNew }, '＋ Přidat novou velikost obalu')));
 }
 
-async function packCall(action, data, okMsg) {
-  const r = await api(action, data);
-  S.packs = normState({ packs: r.packs }).packs;
-  persist(); renderPacks();
-  if (okMsg) toast(okMsg);
-}
+function packNumInputValue(v) { const n = Number(String(v).replace(/\s+/g, '')); return n; }
 
 function packStock(p) {
   let sheet;
   const qty = packNumInput('', 'počet kusů');
   qty.min = '1';
   const quick = h('div', { class: 'chips' }, [10, 50, 100, 200].map((n) => h('button', { class: 'chip', onclick: () => { qty.value = String(n); } }, '+' + n)));
-  const go = h('button', { class: 'wide', style: 'margin-top:12px', onclick: async (ev) => {
-    const n = Math.floor(Number(qty.value) || 0);
+  const go = h('button', { class: 'wide', style: 'margin-top:12px', onclick: () => {
+    const n = Math.floor(packNumInputValue(qty.value) || 0);
     if (n < 1) { toast('Zadej počet kusů, které přibyly.', true); return; }
-    const b = ev.currentTarget; b.disabled = true;
-    try { await packCall('packAdd', { name: p.name, qty: n }, 'Naskladněno ' + n + ' ks (' + p.name + ').'); sheet.close(); }
-    catch (e) { b.disabled = false; handleError(e); }
+    packDelta(p.name, n);
+    toast('Naskladněno ' + n + ' ks (' + p.name + ').');
+    sheet.close();
+    enqueue('packAdd', { name: p.name, qty: n }).then((r) => settlePacks(r.packs)).catch(opFail);
   } }, 'Naskladnit');
   sheet = openSheet([
     h('h2', null, 'Naskladnit obal ' + p.name), h('div', { class: 'muted' }, 'Teď skladem: ' + p.qty + ' ks. Zadané kusy se k nim přičtou.'),
@@ -1149,12 +1344,15 @@ function packEdit(p) {
     h('div', { class: 'muted small' }, 'Přepíše aktuální stav (oprava inventury). Pro přibývající kusy použij Naskladnit.'),
     h('label', null, 'Rozměr'), dim,
     h('label', null, 'Minimum (upozornění při nižší zásobě)'), min,
-    h('button', { class: 'wide', style: 'margin-top:14px', onclick: async (ev) => {
-      const b = ev.currentTarget; b.disabled = true;
-      try {
-        await packCall('packSet', { name: p.name, qty: qty.value, dim: dim.value, min: min.value }, 'Uloženo.');
-        sheet.close();
-      } catch (e) { b.disabled = false; handleError(e); }
+    h('button', { class: 'wide', style: 'margin-top:14px', onclick: () => {
+      const q = qty.value === '' ? null : packNumInputValue(qty.value);
+      const m = min.value === '' ? 0 : packNumInputValue(min.value);
+      if ((q !== null && (!isFinite(q) || q < 0 || Math.floor(q) !== q)) || !isFinite(m) || m < 0 || Math.floor(m) !== m) { toast('Počet musí být celé číslo od 0.', true); return; }
+      const cur = S.packs.find((x) => x.name === p.name);
+      if (cur) { if (q !== null) cur.qty = q; cur.dim = dim.value.trim(); cur.min = m; persist(); if (view === 'packs') renderPacks(); }
+      toast('Uloženo.');
+      sheet.close();
+      enqueue('packSet', { name: p.name, qty: qty.value, dim: dim.value, min: min.value }).then((r) => settlePacks(r.packs)).catch(opFail);
     } }, 'Uložit'),
     h('button', { class: 'ghost wide', onclick: () => sheet.close() }, 'Zrušit')]);
 }
@@ -1168,10 +1366,17 @@ function packNew() {
     h('h2', null, 'Nová velikost obalu'),
     h('label', null, 'Název'), name, h('label', null, 'Rozměr'), dim,
     h('label', null, 'Počáteční počet kusů'), qty, h('label', null, 'Minimum (nepovinné)'), min,
-    h('button', { class: 'wide', style: 'margin-top:14px', onclick: async (ev) => {
-      const b = ev.currentTarget; b.disabled = true;
-      try { await packCall('packNew', { name: name.value, dim: dim.value, qty: qty.value, min: min.value }, 'Obal přidán.'); sheet.close(); }
-      catch (e) { b.disabled = false; handleError(e); }
+    h('button', { class: 'wide', style: 'margin-top:14px', onclick: () => {
+      const nm = name.value.trim();
+      const q = qty.value === '' ? 0 : packNumInputValue(qty.value);
+      const m = min.value === '' ? 0 : packNumInputValue(min.value);
+      if (!nm) { toast('Zadej název velikosti obalu.', true); return; }
+      if (S.packs.some((x) => x.name.toLowerCase() === nm.toLowerCase())) { toast('Obal ' + nm + ' už existuje.', true); return; }
+      if (!isFinite(q) || q < 0 || Math.floor(q) !== q || !isFinite(m) || m < 0 || Math.floor(m) !== m) { toast('Počet musí být celé číslo od 0.', true); return; }
+      S.packs.push({ name: nm, dim: dim.value.trim(), qty: q, min: m }); persist(); renderPacks();
+      toast('Obal přidán.');
+      sheet.close();
+      enqueue('packNew', { name: nm, dim: dim.value, qty: qty.value, min: min.value }).then((r) => settlePacks(r.packs)).catch(opFail);
     } }, 'Přidat'),
     h('button', { class: 'ghost wide', onclick: () => sheet.close() }, 'Zrušit')]);
 }
@@ -1516,6 +1721,7 @@ function renderSettings() {
 
 function showView(name) {
   view = name;
+  if (name !== 'scan') camEnabled = false;
   ['scan', 'list', 'packs', 'settings', 'setup'].forEach((v) => { $('#view-' + v).hidden = v !== name; });
   document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b.dataset.view === name));
   if (name === 'settings') renderSettings();
@@ -1589,19 +1795,21 @@ function init() {
     renderList();
   });
   $('#btn-batch').addEventListener('click', pickBatchCrate);
+  $('#cam-start').addEventListener('click', () => { camEnabled = true; kickScanner(); });
   $('#batch-end').addEventListener('click', endBatch);
-  $('#batch-undo').addEventListener('click', async () => {
+  $('#batch-undo').addEventListener('click', () => {
     if (!batch || !batch.stack.length) return;
     const last = batch.stack[batch.stack.length - 1];
-    const btn = $('#batch-undo'); btn.disabled = true;
-    try {
-      const r = await api('scan', { ean: last.ean, delta: -1, qty: last.qty, crate: batch.crate });
-      if (r.blocked) throw new Error(r.note || 'Nelze vrátit.');
-      const it = upsertItem(r.item);
-      batch.stack.pop(); batch.count -= last.qty;
-      toast('Vráceno: −' + last.qty + ' · ' + itemName(it) + ' ' + it.velikost);
-    } catch (e) { handleError(e); }
+    const cur = S.items.find((x) => x.ean === last.ean);
+    if (!cur || (cur.crates[batch.crate] || 0) < last.qty || cur.ks < last.qty) { toast('Poslední kus už nejde vrátit (změnil se stav).', true); return; }
+    const it = applyLocal(last.ean, -1, batch.crate, last.qty);
+    batch.stack.pop(); batch.count -= last.qty;
+    toast('Vráceno: −' + last.qty + ' · ' + itemName(it) + ' ' + it.velikost);
     updateBatchBar();
+    enqueue('scan', { ean: last.ean, delta: -1, qty: last.qty, crate: batch.crate }).then((r) => {
+      if (r.blocked) { toast(r.note || 'Nelze vrátit.', true); resync(); return; }
+      settle(r.item);
+    }).catch(opFail);
   });
   $('#btn-refresh').addEventListener('click', async () => { if (await loadState()) toast('Obnoveno.'); });
   $('#btn-export').addEventListener('click', doExport);

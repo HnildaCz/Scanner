@@ -12,6 +12,7 @@
 </head>
 <body>
 <div id="loadbar" class="loadbar" hidden></div>
+<div id="syncpill" class="syncpill" hidden></div>
 
 <main id="app">
   <!-- Nastavení spojení (první spuštění) -->
@@ -23,6 +24,7 @@
       <video id="video" playsinline muted autoplay></video>
       <div class="frame"></div>
       <div id="cam-msg" class="cam-msg" hidden></div>
+      <button id="cam-start" class="cam-start" type="button" hidden>▶ Spustit sken</button>
       <button id="btn-torch" class="torch" type="button" hidden aria-label="Baterka">🔦</button>
     </div>
     <div class="scan-controls">

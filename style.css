@@ -170,3 +170,7 @@ button.mini { min-height: 34px; padding: 4px 10px; font-size: 13px; }
 .pk-qty small { font-size: 14px; color: var(--muted); font-weight: 600; }
 .pk-btns { grid-column: 1 / -1; display: flex; gap: 8px; }
 .pk-btns button { flex: 1; }
+
+/* skener pod tlačítkem + stav ukládání */
+.cam-start { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6; min-height: 64px; padding: 0 28px; font-size: 20px; border-radius: 32px; box-shadow: 0 4px 18px rgba(0,0,0,.5); }
+.syncpill { position: fixed; left: 50%; transform: translateX(-50%); top: calc(8px + env(safe-area-inset-top)); z-index: 90; background: #111827; color: #fff; padding: 6px 14px; border-radius: 999px; font-size: 13px; opacity: .92; pointer-events: none; }

@@ -1,5 +1,5 @@
 // Service worker: jen pro instalaci na plochu a rychlý start. API (Apps Script) se nikdy nekešuje.
-const CACHE = 'sklad-v4';
+const CACHE = 'sklad-v5';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'zxing.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
