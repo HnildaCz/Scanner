@@ -178,6 +178,6 @@ button.mini { min-height: 34px; padding: 4px 10px; font-size: 13px; }
 .lb-tabs button { padding: 10px 16px; border-radius: 22px; background: rgba(255,255,255,.2); color: #fff; font-size: 15px; min-height: 44px; }
 .lb-tabs button.on { background: #fff; color: #111; }
 .photo2 { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line, #e5e7eb); }
-.photo-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.photo-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(30%, 1fr)); gap: 8px; }
 .photo-pair .photo-prev { margin: 0; }
 .photo-pair .cap { text-align: center; font-size: 12px; color: #6b7280; margin-top: 2px; }
