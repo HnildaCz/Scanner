@@ -159,3 +159,14 @@ label { display: block; font-weight: 600; margin: 12px 0 6px; }
 .cc-sub { font-size: 12px; color: var(--muted); }
 .item .col { display: grid; gap: 6px; justify-items: end; }
 button.mini { min-height: 34px; padding: 4px 10px; font-size: 13px; }
+
+/* obaly */
+.pack-list { display: grid; gap: 8px; padding: 8px 12px; }
+.pack-card { background: var(--card); border-radius: 14px; padding: 12px; display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; align-items: center; border: 2px solid transparent; }
+.pack-card.low { border-color: var(--danger); background: #fff5f5; }
+.pk-name { font-weight: 800; font-size: 20px; }
+.pk-qty { font-size: 34px; font-weight: 800; text-align: right; }
+.pack-card.low .pk-qty { color: var(--danger); }
+.pk-qty small { font-size: 14px; color: var(--muted); font-weight: 600; }
+.pk-btns { grid-column: 1 / -1; display: flex; gap: 8px; }
+.pk-btns button { flex: 1; }

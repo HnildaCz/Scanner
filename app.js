@@ -43,7 +43,8 @@ function normState(st) {
     types: (st.types || []).map((t) => (typeof t === 'string' ? t : t && t.typ)).filter(Boolean),
     sizes: st.sizes || [],
     mats: st.mats || [],
-    maxCrate: st.maxCrate || 32
+    maxCrate: st.maxCrate || 32,
+    packs: (st.packs || []).map((p) => ({ name: p.name, dim: p.dim || '', qty: Number(p.qty) || 0, min: Number(p.min) || 0 }))
   };
 }
 
@@ -76,7 +77,7 @@ function parseHashCfg() {
 function persist() {
   lsSet(LS_STATE, {
     items: S.items.map(({ _hay, ...r }) => r),
-    types: S.types, sizes: S.sizes, mats: S.mats, maxCrate: S.maxCrate
+    types: S.types, sizes: S.sizes, mats: S.mats, maxCrate: S.maxCrate, packs: S.packs
   });
 }
 
@@ -132,6 +133,7 @@ async function loadState(silent) {
     lastLoad = Date.now();
     persist();
     renderList();
+    if (view === 'packs') renderPacks();
     return true;
   } catch (e) {
     if (!silent || e.code === 'AUTH') handleError(e);
@@ -603,6 +605,35 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
   const priceRow = out && !o.blocked ? h('div', null,
     h('div', { class: 'muted small', style: 'margin-top:12px' }, 'Prodejní cena (nepovinné):'),
     h('div', { class: 'row', style: 'margin-top:6px' }, priceInp, priceBtn), priceMsg) : null;
+  // obal použitý při výdeji (nepovinný; sníží zásobu obalů)
+  let packSaved = false;
+  const packSel = h('select', { style: 'flex:2' });
+  const packQty = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: '1', style: 'max-width:80px' });
+  const packMsg = h('div');
+  const fillPackSel = () => {
+    const cur = packSel.value;
+    packSel.replaceChildren(h('option', { value: '' }, '— bez obalu —'),
+      ...S.packs.map((p) => h('option', { value: p.name, disabled: p.qty < 1 && p.name !== cur }, p.name + (p.dim ? ' (' + p.dim + ')' : '') + ' · skladem ' + p.qty)));
+    packSel.value = S.packs.some((p) => p.name === cur) ? cur : '';
+  };
+  fillPackSel();
+  const applyPacks = (list) => { if (list) { S.packs = normState({ packs: list }).packs; persist(); } fillPackSel(); if (view === 'packs') renderPacks(); };
+  const packBtn = h('button', { class: 'fixed secondary', style: 'min-height:46px', onclick: async (ev) => {
+    const b = ev.currentTarget; stopTimer();
+    if (!logRows.length) { toast('Výdej už je vrácený, obal se neukládá.', true); return; }
+    b.disabled = true;
+    try {
+      const n = Math.max(1, Math.floor(Number(packQty.value) || 1));
+      const r = await api('setPack', { ean: it.ean, rows: logRows, pack: packSel.value, qty: n });
+      applyPacks(r.packs);
+      packMsg.replaceChildren(h('div', { class: 'okbox' }, r.pack ? 'Obal ' + r.pack + ' × ' + r.qty + ' (zásoba snížena).' : 'Obal odstraněn, zásoba vrácena.'));
+      packSaved = !!r.pack;
+    } catch (e) { handleError(e); }
+    b.disabled = false;
+  } }, 'Uložit obal');
+  const packRow = out && !o.blocked && S.packs.length ? h('div', null,
+    h('div', { class: 'muted small', style: 'margin-top:12px' }, 'Obal (nepovinné, počet obalů výchozí 1):'),
+    h('div', { class: 'row', style: 'margin-top:6px' }, packSel, packQty, packBtn), packMsg) : null;
   const resThumb = thumbEl(it, 160);
   if (it.foto || thumbs[it.ean]) { resThumb.style.cursor = 'zoom-in'; resThumb.addEventListener('click', () => openPhoto(it)); }
   const body = [
@@ -615,6 +646,7 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
       h('div', null, ksEl, deltaEl)),
     crateRow,
     priceRow,
+    packRow,
     moreRow,
     it.note ? h('div', { class: 'warnbox' }, 'Poznámka: ' + it.note) : null,
     o.blocked ? h('div', { class: 'errbox' }, 'Stav je už 0 ks, nelze odečíst.') : null,
@@ -629,7 +661,9 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
           try {
             const r = await api('scan', { ean: it.ean, delta: -delta, qty: Math.max(1, done), crate: o.crate || undefined, cancelRows: out && logRows.length ? logRows : undefined });
             const u = upsertItem(r.item);
+            if (r.packs) applyPacks(r.packs);
             done = 0; logRows = [];
+            if (packSaved) { packMsg.replaceChildren(h('div', { class: 'okbox' }, 'Obal vrácen do zásoby.')); packSaved = false; }
             ksEl.textContent = u.ks + ' ks';
             deltaEl.textContent = 'vráceno zpět';
             msg.replaceChildren(h('div', { class: 'okbox' }, 'Poslední změna vrácena.'));
@@ -1054,6 +1088,94 @@ function renderList() {
   listEl.replaceChildren(...out);
 }
 
+/* ---------------- obaly ---------------- */
+
+function packNumInput(value, ph) {
+  return h('input', { type: 'number', inputmode: 'numeric', min: '0', step: '1', value: value === undefined ? '' : String(value), placeholder: ph || '' });
+}
+
+function renderPacks() {
+  const box = $('#view-packs');
+  if (!box) return;
+  const low = (p) => p.min > 0 && p.qty < p.min;
+  const total = S.packs.reduce((a, p) => a + p.qty, 0);
+  const cards = S.packs.map((p) =>
+    h('div', { class: 'pack-card' + (low(p) ? ' low' : '') },
+      h('div', { class: 'pk-main' },
+        h('div', { class: 'pk-name' }, p.name, h('span', { class: 'muted small' }, p.dim ? '  ' + p.dim : '')),
+        h('div', { class: 'muted small' }, p.min > 0 ? 'minimum ' + p.min + ' ks' + (low(p) ? ' · POD MINIMEM' : '') : 'minimum nenastaveno')),
+      h('div', { class: 'pk-qty' }, p.qty, h('small', null, ' ks')),
+      h('div', { class: 'pk-btns' },
+        h('button', { class: 'fixed', onclick: () => packStock(p) }, '＋ Naskladnit'),
+        h('button', { class: 'fixed secondary', onclick: () => packEdit(p) }, 'Upravit'))));
+  box.replaceChildren(
+    h('header', { class: 'list-head' }, h('div', { class: 'totals' }, 'Obaly · ' + total + ' ks celkem')),
+    S.packs.length ? h('div', { class: 'pack-list' }, cards) : h('div', { class: 'empty' }, 'Zatím žádné obaly. Přidej první velikost.'),
+    h('div', { style: 'padding:8px 16px 24px' }, h('button', { class: 'secondary wide', onclick: packNew }, '＋ Přidat novou velikost obalu')));
+}
+
+async function packCall(action, data, okMsg) {
+  const r = await api(action, data);
+  S.packs = normState({ packs: r.packs }).packs;
+  persist(); renderPacks();
+  if (okMsg) toast(okMsg);
+}
+
+function packStock(p) {
+  let sheet;
+  const qty = packNumInput('', 'počet kusů');
+  qty.min = '1';
+  const quick = h('div', { class: 'chips' }, [10, 50, 100, 200].map((n) => h('button', { class: 'chip', onclick: () => { qty.value = String(n); } }, '+' + n)));
+  const go = h('button', { class: 'wide', style: 'margin-top:12px', onclick: async (ev) => {
+    const n = Math.floor(Number(qty.value) || 0);
+    if (n < 1) { toast('Zadej počet kusů, které přibyly.', true); return; }
+    const b = ev.currentTarget; b.disabled = true;
+    try { await packCall('packAdd', { name: p.name, qty: n }, 'Naskladněno ' + n + ' ks (' + p.name + ').'); sheet.close(); }
+    catch (e) { b.disabled = false; handleError(e); }
+  } }, 'Naskladnit');
+  sheet = openSheet([
+    h('h2', null, 'Naskladnit obal ' + p.name), h('div', { class: 'muted' }, 'Teď skladem: ' + p.qty + ' ks. Zadané kusy se k nim přičtou.'),
+    h('label', null, 'Kolik kusů přibylo'), qty, quick, go,
+    h('button', { class: 'ghost wide', onclick: () => sheet.close() }, 'Zrušit')]);
+}
+
+function packEdit(p) {
+  let sheet;
+  const qty = packNumInput(p.qty), min = packNumInput(p.min || '', 'bez upozornění');
+  const dim = h('input', { value: p.dim, maxlength: '40', placeholder: 'např. 35 × 45 cm' });
+  sheet = openSheet([
+    h('h2', null, 'Upravit obal ' + p.name),
+    h('label', null, 'Skladem (přesný počet)'), qty,
+    h('div', { class: 'muted small' }, 'Přepíše aktuální stav (oprava inventury). Pro přibývající kusy použij Naskladnit.'),
+    h('label', null, 'Rozměr'), dim,
+    h('label', null, 'Minimum (upozornění při nižší zásobě)'), min,
+    h('button', { class: 'wide', style: 'margin-top:14px', onclick: async (ev) => {
+      const b = ev.currentTarget; b.disabled = true;
+      try {
+        await packCall('packSet', { name: p.name, qty: qty.value, dim: dim.value, min: min.value }, 'Uloženo.');
+        sheet.close();
+      } catch (e) { b.disabled = false; handleError(e); }
+    } }, 'Uložit'),
+    h('button', { class: 'ghost wide', onclick: () => sheet.close() }, 'Zrušit')]);
+}
+
+function packNew() {
+  let sheet;
+  const name = h('input', { maxlength: '20', placeholder: 'např. XXL', autocomplete: 'off' });
+  const dim = h('input', { maxlength: '40', placeholder: 'např. 50 × 60 cm' });
+  const qty = packNumInput('0'), min = packNumInput('', 'bez upozornění');
+  sheet = openSheet([
+    h('h2', null, 'Nová velikost obalu'),
+    h('label', null, 'Název'), name, h('label', null, 'Rozměr'), dim,
+    h('label', null, 'Počáteční počet kusů'), qty, h('label', null, 'Minimum (nepovinné)'), min,
+    h('button', { class: 'wide', style: 'margin-top:14px', onclick: async (ev) => {
+      const b = ev.currentTarget; b.disabled = true;
+      try { await packCall('packNew', { name: name.value, dim: dim.value, qty: qty.value, min: min.value }, 'Obal přidán.'); sheet.close(); }
+      catch (e) { b.disabled = false; handleError(e); }
+    } }, 'Přidat'),
+    h('button', { class: 'ghost wide', onclick: () => sheet.close() }, 'Zrušit')]);
+}
+
 /* ---------------- přehled bedýnek ---------------- */
 
 // c -> [{ it, n }]; klíč 0 = kusy mimo bedýnky
@@ -1394,10 +1516,11 @@ function renderSettings() {
 
 function showView(name) {
   view = name;
-  ['scan', 'list', 'settings', 'setup'].forEach((v) => { $('#view-' + v).hidden = v !== name; });
+  ['scan', 'list', 'packs', 'settings', 'setup'].forEach((v) => { $('#view-' + v).hidden = v !== name; });
   document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b.dataset.view === name));
   if (name === 'settings') renderSettings();
   if (name === 'list') renderList();
+  if (name === 'packs') renderPacks();
   if (name === 'scan') refreshIfStale();
   kickScanner();
 }
