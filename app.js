@@ -39,7 +39,7 @@ const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } ca
 function normState(st) {
   st = st || {};
   return {
-    items: (st.items || []).map((it) => Object.assign({ mat: '', note: '', crates: {} }, it)),
+    items: (st.items || []).map((it) => Object.assign({ mat: '', note: '', crates: {}, dmg: [] }, it)),
     types: (st.types || []).map((t) => (typeof t === 'string' ? t : t && t.typ)).filter(Boolean),
     sizes: st.sizes || [],
     mats: st.mats || [],
@@ -61,6 +61,8 @@ let pendingQty = 0;           // počet kusů předaný průvodci (režim bedýn
 let listMode = localStorage.getItem(LS_LISTMODE) === 'crates' ? 'crates' : 'items';
 let filterTyp = localStorage.getItem(LS_FILTER) || '';
 let lastLoad = 0;
+const dmgThumbs = {};         // id fotky poškození -> dataURL (čerstvě pořízené)
+const MAX_DMG = 5;
 const thumbs3 = {};           // ean -> dataURL čerstvé fotky vnitřku
 const thumbs2 = {};           // ean -> dataURL čerstvé fotky zezadu
 const thumbs = {};            // ean -> dataURL čerstvě pořízené fotky (jen v paměti)
@@ -262,6 +264,12 @@ function thumbUrl3(it, size) {
   return '';
 }
 
+function thumbDmg(id, size) {
+  if (dmgThumbs[id]) return dmgThumbs[id];
+  if (id && !String(id).startsWith('tmp')) return 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(id) + '&sz=w' + (size || 240);
+  return '';
+}
+
 function thumbEl(it, size) {
   const url = thumbUrl(it, size);
   const box = h('div', { class: 'thumb' });
@@ -283,7 +291,7 @@ const subText = (it) => [it.mat, cratesText(it), it.ean].filter(Boolean).join(' 
 
 function upsertItem(it) {
   const i = S.items.findIndex((x) => x.ean === it.ean);
-  const merged = Object.assign({ mat: '', note: '', crates: {} }, i >= 0 ? S.items[i] : {}, it);
+  const merged = Object.assign({ mat: '', note: '', crates: {}, dmg: [] }, i >= 0 ? S.items[i] : {}, it);
   merged._hay = undefined;
   if (i >= 0) S.items[i] = merged; else S.items.push(merged);
   persist();
@@ -316,10 +324,17 @@ const queryWords = (q) => String(q || '').toLowerCase().split(/\s+/).filter(Bool
 
 function openPhoto(it, which) {
   const urls = [thumbUrl(it, 1600), thumbUrl2(it, 1600), thumbUrl3(it, 1600)];
-  const names = ['zepředu', 'zezadu', 'vnitřek'], tabNames = ['Zepředu', 'Zezadu', 'Vnitřek'];
-  const avail = [0, 1, 2].filter((i) => urls[i]);
-  let cur = which && urls[which] ? which : (avail.length ? avail[0] : -1);
-  if (cur < 0) return;
+  const names = ['zepředu', 'zezadu', 'vnitřek'];
+  const idx = [0, 1, 2].filter((i) => urls[i]);
+  if (!idx.length) return;
+  const start = Math.max(0, idx.indexOf(which));
+  openGallery(idx.map((i) => urls[i]), idx.map((i) => names[i]), itemName(it) + ' · vel. ' + it.velikost, start);
+}
+
+// celoobrazovkové zobrazení fotek; při více fotkách jsou nahoře záložky
+function openGallery(urls, names, title, start) {
+  if (!urls.length) return;
+  let cur = start || 0;
   overlays++;
   let closed = false;
   const close = () => { if (closed) return; closed = true; box.remove(); overlays--; kickScanner(); };
@@ -329,11 +344,11 @@ function openPhoto(it, which) {
   const tabs = h('div', { class: 'lb-tabs' });
   const show = () => {
     img.src = urls[cur];
-    hint.textContent = itemName(it) + ' · vel. ' + it.velikost + (avail.length > 1 ? ' · ' + names[cur] : '') + ' · dvěma prsty zvětšíš';
-    tabs.querySelectorAll('button').forEach((b, i) => b.classList.toggle('on', avail[i] === cur));
+    hint.textContent = title + (urls.length > 1 ? ' · ' + names[cur] : '') + ' · dvěma prsty zvětšíš';
+    tabs.querySelectorAll('button').forEach((b, i) => b.classList.toggle('on', i === cur));
   };
-  if (avail.length > 1) {
-    avail.forEach((i) => tabs.append(h('button', { type: 'button', onclick: () => { cur = i; show(); } }, tabNames[i])));
+  if (urls.length > 1) {
+    urls.forEach((u, i) => tabs.append(h('button', { type: 'button', onclick: () => { cur = i; show(); } }, names[i].charAt(0).toUpperCase() + names[i].slice(1))));
   }
   const box = h('div', { class: 'lightbox', onclick: (e) => { if (e.target === box) close(); } },
     img, tabs,
@@ -1085,6 +1100,7 @@ function startWizard(o) {
     photo: '', photoId: from && from.foto ? from.foto : '', fromThumb: from ? thumbUrl(from, 600) : '',
     photo2: '', photo2Id: from && from.foto2 ? from.foto2 : '', fromThumb2: from ? thumbUrl2(from, 600) : '', noPhoto2: false,
     photo3: '', photo3Id: from && from.foto3 ? from.foto3 : '', fromThumb3: from ? thumbUrl3(from, 600) : '',
+    dmg: [],
     noPhoto: false, qty: pendingQty || 1
   };
   pendingQty = 0;
@@ -1220,7 +1236,28 @@ function startWizard(o) {
       rf();
       return h('div', { class: 'photo2' }, h('label', { style: 'margin-top:0' }, 'Fotka ' + label + ' (nepovinné)'), pv, mg, f, b, d);
     };
-    const back = [extra(2, 'zezadu'), extra(3, 'vnitřek')];
+    // fotky poškození (nepovinné, až MAX_DMG; nekopírují se z jiného zboží)
+    const fileD = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
+    const dmgBox = h('div', { class: 'photo2' });
+    const rfD = () => {
+      dmgBox.replaceChildren(
+        h('label', { style: 'margin-top:0' }, 'Fotky poškození (nepovinné, ' + w.dmg.length + '/' + MAX_DMG + ')'),
+        w.dmg.length ? h('div', { class: 'dmg-grid' }, w.dmg.map((u, i) => h('div', { class: 'dmg-cell' },
+          h('img', { src: u, alt: '' }),
+          h('button', { type: 'button', class: 'dmg-x', 'aria-label': 'Odebrat', onclick: () => { w.dmg.splice(i, 1); rfD(); } }, '✕')))) : null,
+        fileD,
+        w.dmg.length < MAX_DMG ? h('button', { class: 'secondary wide', type: 'button', onclick: () => fileD.click() }, '📷 Přidat fotku poškození') : null);
+    };
+    fileD.addEventListener('change', async () => {
+      const fl = fileD.files && fileD.files[0];
+      fileD.value = '';
+      if (!fl || w.dmg.length >= MAX_DMG) return;
+      try { setBusy(1); w.dmg.push(await fileToDataUrl(fl, 1000, 0.7)); rfD(); }
+      catch (e) { err = 'Fotku se nepodařilo zpracovat.'; draw(); }
+      finally { setBusy(-1); }
+    });
+    rfD();
+    const back = [extra(2, 'zezadu'), extra(3, 'vnitřek'), dmgBox];
     return [prev, msgEl, file,
       h('button', { class: 'secondary wide', onclick: () => file.click() }, w.photo || w.photoId ? '📷 Vyfotit znovu' : '📷 Vyfotit'),
       back,
@@ -1262,27 +1299,30 @@ function startWizard(o) {
           note: w.note.trim(), crate: w.crate || undefined, ks: w.qty,
           photo: w.photo || undefined, photoId: !w.photo && w.photoId ? w.photoId : undefined,
           photo2: w.photo2 || undefined, photo2Id: !w.photo2 && w.photo2Id ? w.photo2Id : undefined,
-          photo3: w.photo3 || undefined, photo3Id: !w.photo3 && w.photo3Id ? w.photo3Id : undefined
+          photo3: w.photo3 || undefined, photo3Id: !w.photo3 && w.photo3Id ? w.photo3Id : undefined,
+          damage: w.dmg.length ? w.dmg.slice() : undefined
         };
         if (!S.types.includes(w.typ)) S.types.push(w.typ);
         if (w.photo) thumbs[code] = w.photo;
         if (w.photo2) thumbs2[code] = w.photo2;
         if (w.photo3) thumbs3[code] = w.photo3;
+        const tmpDmg = w.dmg.map((u, i) => { const id = 'tmp' + Date.now() + '_' + i; dmgThumbs[id] = u; return id; });
         if (w.crate) localStorage.setItem(LS_CRATE, String(w.crate));
         const it = upsertItem({ ean: code, typ: w.typ, mat: w.mat, barva: w.barva, velikost: w.velikost, ks: w.qty,
-          crates: w.crate ? { [w.crate]: w.qty } : {}, note: w.note.trim(), foto: !w.photo && w.photoId ? w.photoId : '', foto2: !w.photo2 && w.photo2Id ? w.photo2Id : '', foto3: !w.photo3 && w.photo3Id ? w.photo3Id : '', updated: '' });
+          crates: w.crate ? { [w.crate]: w.qty } : {}, note: w.note.trim(), foto: !w.photo && w.photoId ? w.photoId : '', foto2: !w.photo2 && w.photo2Id ? w.photo2Id : '', foto3: !w.photo3 && w.photo3Id ? w.photo3Id : '', dmg: tmpDmg, updated: '' });
         toast('Založeno: ' + itemName(it) + ', ' + it.velikost + ' (' + it.ks + ' ks)');
         if (batch && w.crate === batch.crate) { batch.count += it.ks; updateBatchBar(); }
         sheet.close();
         enqueue('create', payload).then((r) => {
           if (r.types) S.types = r.types;
+          (r.item.dmg || []).forEach((id, i) => { if (tmpDmg[i] && dmgThumbs[tmpDmg[i]]) dmgThumbs[id] = dmgThumbs[tmpDmg[i]]; });
           if (r.item.ean !== code) {                     // server přidělil jiný interní kód
             if (thumbs[code]) { thumbs[r.item.ean] = thumbs[code]; delete thumbs[code]; }
             if (thumbs2[code]) { thumbs2[r.item.ean] = thumbs2[code]; delete thumbs2[code]; }
             if (thumbs3[code]) { thumbs3[r.item.ean] = thumbs3[code]; delete thumbs3[code]; }
             removeItem(code); upsertItem(r.item);
           } else if (opPending === 0) upsertItem(r.item);
-          else upsertItem({ ean: code, foto: r.item.foto, foto2: r.item.foto2 || '', foto3: r.item.foto3 || '', updated: r.item.updated });
+          else upsertItem({ ean: code, foto: r.item.foto, foto2: r.item.foto2 || '', foto3: r.item.foto3 || '', dmg: r.item.dmg || [], updated: r.item.updated });
         }).catch((e) => {
           removeItem(code); delete thumbs[code]; delete thumbs2[code]; delete thumbs3[code];
           toast('Zboží ' + itemName(it) + ' (' + it.velikost + ') se nepodařilo uložit: ' + ((e && e.message) || 'chyba') + ' Založ ho prosím znovu.', true);
@@ -1579,8 +1619,10 @@ function crateEditor(it, onSaved) {
 
 function openDetail(ean, opts) {
   let sheet;
+  let view = 'detail';
   const find = () => S.items.find((x) => x.ean === ean);
   const draw = () => {
+    view = 'detail';
     const it = find();
     if (!it) { sheet.close(); return; }
     const big = thumbUrl(it, 800);
@@ -1613,6 +1655,7 @@ function openDetail(ean, opts) {
         : (have.length ? mkImg(have[0]) : null),
       have.length ? h('div', { class: 'muted small', style: 'text-align:center;margin-top:4px' }, '🔍 Klepnutím otevřeš fotku ve velkém') : null,
       h('h2', { style: 'margin-top:12px' }, itemName(it)),
+      dmgSection(it),
       h('dl', { class: 'kv' },
         h('dt', null, 'Velikost'), h('dd', null, it.velikost),
         it.mat ? [h('dt', null, 'Materiál'), h('dd', null, it.mat)] : null,
@@ -1634,9 +1677,53 @@ function openDetail(ean, opts) {
     ]);
   };
 
+  // sekce Poškození v detailu: náhledy + přidání další fotky (ukládá se na pozadí)
+  const dmgSection = (it) => {
+    const ids = it.dmg || [];
+    const file = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
+    file.addEventListener('change', async () => {
+      const fl = file.files && file.files[0];
+      file.value = '';
+      if (!fl) return;
+      try {
+        setBusy(1);
+        const url = await fileToDataUrl(fl, 1000, 0.7);
+        const cur = find();
+        if (!cur || (cur.dmg || []).length >= MAX_DMG) return;
+        const tmp = 'tmp' + Date.now();
+        dmgThumbs[tmp] = url;
+        const ean0 = cur.ean;
+        upsertItem({ ean: ean0, dmg: (cur.dmg || []).concat([tmp]) });
+        draw();
+        enqueue('addDamage', { ean: ean0, photo: url }).then((r) => {
+          dmgThumbs[r.id] = url;
+          const now = S.items.find((x) => x.ean === ean0);
+          if (now) upsertItem({ ean: ean0, dmg: (now.dmg || []).map((x) => (x === tmp ? r.id : x)) });
+          if (sheet && sheet.el.isConnected && view === 'detail') draw();
+        }).catch((e) => {
+          const now = S.items.find((x) => x.ean === ean0);
+          if (now) upsertItem({ ean: ean0, dmg: (now.dmg || []).filter((x) => x !== tmp) });
+          toast('Fotku poškození se nepodařilo uložit: ' + ((e && e.message) || 'chyba'), true);
+          resync();
+        });
+      } catch (e) { toast('Fotku se nepodařilo zpracovat.', true); }
+      finally { setBusy(-1); }
+    });
+    const urls = ids.map((id) => thumbDmg(id, 1600));
+    return h('div', { class: 'photo2' },
+      h('div', { class: 'muted small' }, 'Poškození (' + ids.length + '/' + MAX_DMG + ')'),
+      ids.length ? h('div', { class: 'dmg-grid' }, ids.map((id, i) => h('div', { class: 'dmg-cell' },
+        h('img', { src: thumbDmg(id, 400), alt: '', referrerpolicy: 'no-referrer', class: 'zoomable',
+          onclick: () => openGallery(urls, ids.map((_, k) => 'poškození ' + (k + 1)), itemName(it) + ' · vel. ' + it.velikost, i),
+          onerror: (ev) => { ev.target.style.display = 'none'; } })))) : null,
+      file,
+      ids.length < MAX_DMG ? h('button', { class: 'secondary wide', type: 'button', style: 'margin-top:8px', onclick: () => file.click() }, '📷 Přidat fotku poškození') : null);
+  };
+
   const drawEdit = () => {
+    view = 'edit';
     const it = find();
-    const e = { photo: '', removePhoto: false, photo2: '', removePhoto2: false, photo3: '', removePhoto3: false };
+    const e = { photo: '', removePhoto: false, photo2: '', removePhoto2: false, photo3: '', removePhoto3: false, removeDmg: [] };
     const typSel = h('select', null, S.types.map((t) => h('option', { value: t }, t)));
     typSel.value = it.typ;
     const eanInp = h('input', { value: it.ean, autocomplete: 'off', inputmode: 'text' });
@@ -1676,13 +1763,23 @@ function openDetail(ean, opts) {
       return h('div', { class: 'photo2' }, h('label', { style: 'margin-top:0' }, 'Fotka ' + label + ' (nepovinné)'), pv, f, b, d);
     };
     const extra2 = extra(2, 'zezadu'), extra3 = extra(3, 'vnitřek');
+    const dmgEdit = h('div', { class: 'photo2' });
+    const rfDe = () => {
+      const ids = (it.dmg || []).filter((id) => !e.removeDmg.includes(id));
+      dmgEdit.replaceChildren(
+        h('label', { style: 'margin-top:0' }, 'Fotky poškození (' + ids.length + '/' + MAX_DMG + ')'),
+        ids.length ? h('div', { class: 'dmg-grid' }, ids.map((id) => h('div', { class: 'dmg-cell' },
+          h('img', { src: thumbDmg(id, 400), alt: '', referrerpolicy: 'no-referrer' }),
+          h('button', { type: 'button', class: 'dmg-x', 'aria-label': 'Odebrat', onclick: () => { e.removeDmg.push(id); rfDe(); } }, '✕')))) : h('div', { class: 'muted small' }, 'Žádné. Nové přidáš v detailu zboží.'));
+    };
+    rfDe();
     const errBox = h('div');
     sheet.replace([
       h('h2', null, 'Upravit zboží'),
       h('label', { style: 'margin-top:0' }, 'Fotka zepředu'),
       prev, file,
       h('button', { class: 'secondary wide', style: 'margin-top:8px', onclick: () => file.click() }, '📷 Nová fotka'),
-      extra2, extra3,
+      extra2, extra3, dmgEdit,
       h('label', null, 'Kód (EAN)'), eanInp,
       h('div', { class: 'muted small' }, 'Změní se jen kód. Stav, fotka a bedýnky zůstanou. Kód musí být nový.'),
       h('label', null, 'Typ'), typSel,
@@ -1696,7 +1793,7 @@ function openDetail(ean, opts) {
           const b = ev.currentTarget; b.disabled = true;
           try {
             const newEan = eanInp.value.trim();
-            const payload = { ean, newEan: newEan || undefined, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, note: noteArea.value.trim(), photo: e.photo || undefined, photo2: e.photo2 || undefined, removePhoto2: e.removePhoto2 && !e.photo2 ? true : undefined, photo3: e.photo3 || undefined, removePhoto3: e.removePhoto3 && !e.photo3 ? true : undefined };
+            const payload = { ean, newEan: newEan || undefined, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, note: noteArea.value.trim(), photo: e.photo || undefined, photo2: e.photo2 || undefined, removePhoto2: e.removePhoto2 && !e.photo2 ? true : undefined, photo3: e.photo3 || undefined, removePhoto3: e.removePhoto3 && !e.photo3 ? true : undefined, removeDmg: e.removeDmg.filter((x) => !String(x).startsWith('tmp')).length ? e.removeDmg.filter((x) => !String(x).startsWith('tmp')) : undefined };
             if (S.mats.length) payload.mat = matSel.value;
             const r = await api('update', payload);
             S.types = r.types;
@@ -1723,6 +1820,7 @@ function openDetail(ean, opts) {
   };
 
   const confirmDelete = (it) => {
+    view = 'del';
     sheet.replace([
       h('h2', null, 'Smazat zboží?'),
       h('div', null, itemName(it) + ', vel. ' + it.velikost + ' (' + it.ks + ' ks)'),
