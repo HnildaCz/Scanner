@@ -25,6 +25,8 @@ const CZ = new Intl.Collator('cs');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 const crateLabel = (n) => 'H' + n;
+const crateNums = () => S.crates.map((c) => c.n);
+const crateInfo = (n) => S.crates.find((c) => c.n === n) || { n, name: '', note: '' };
 
 /* ---------------- konfigurace a stav ---------------- */
 
@@ -44,6 +46,8 @@ function normState(st) {
     sizes: st.sizes || [],
     mats: st.mats || [],
     maxCrate: st.maxCrate || 32,
+    crates: (st.crates && st.crates.length ? st.crates : Array.from({ length: st.maxCrate || 32 }, (_, i) => ({ n: i + 1 })))
+      .map((c) => ({ n: Number(c.n), name: c.name || '', note: c.note || '' })).sort((a, b) => a.n - b.n),
     packs: (st.packs || []).map((p) => ({ name: p.name, dim: p.dim || '', qty: Number(p.qty) || 0, min: Number(p.min) || 0 }))
   };
 }
@@ -81,7 +85,7 @@ function parseHashCfg() {
 function persist() {
   lsSet(LS_STATE, {
     items: S.items.map(({ _hay, ...r }) => r),
-    types: S.types, sizes: S.sizes, mats: S.mats, maxCrate: S.maxCrate, packs: S.packs
+    types: S.types, sizes: S.sizes, mats: S.mats, maxCrate: S.maxCrate, crates: S.crates, packs: S.packs
   });
 }
 
@@ -661,7 +665,7 @@ function askCrate(it, delta) {
     let done = false, sheet;
     const finish = (v) => { if (done) return; done = true; sheet.close(false); resolve(v); };
     const grid = h('div', { class: 'crate-grid' });
-    const nums = out ? used : Array.from({ length: S.maxCrate }, (_, i) => i + 1);
+    const nums = out ? used : crateNums();
     nums.forEach((c) => {
       const n = it.crates[c] || 0;
       grid.append(h('button', { class: 'crate' + (n ? ' has' : ''), onclick: () => finish(c) },
@@ -726,7 +730,7 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
     stopTimer();
     const unassigned = Math.max(0, it.ks - cratesSum(it));
     const nums = out ? cratesOf(it).filter((c) => c !== o.crate)
-      : Array.from({ length: S.maxCrate }, (_, i) => i + 1).filter((c) => c !== o.crate);
+      : crateNums().filter((c) => c !== o.crate);
     const noneOk = o.crate !== 0 && (!out || unassigned > 0);
     const apply = (c) => {
       // příjem: kus se přesune z aktuální bedýnky do vybrané; výdej: kus se „vezme“ z jiné bedýnky
@@ -999,7 +1003,7 @@ function pickBatchCrate() {
   const totals = {};
   S.items.forEach((it) => cratesOf(it).forEach((c) => { totals[c] = (totals[c] || 0) + it.crates[c]; }));
   let sheet;
-  const grid = h('div', { class: 'crate-grid' }, Array.from({ length: S.maxCrate }, (_, i) => i + 1).map((c) =>
+  const grid = h('div', { class: 'crate-grid' }, crateNums().map((c) =>
     h('button', { class: 'crate' + (totals[c] ? ' has' : ''), onclick: () => { sheet.close(false); paused = false; startBatch(c); } },
       crateLabel(c), totals[c] ? h('small', null, totals[c] + ' ks') : null)));
   sheet = openSheet([
@@ -1274,7 +1278,7 @@ function startWizard(o) {
     noteArea.addEventListener('input', () => { w.note = noteArea.value; });
     const crateSel = h('select', null,
       h('option', { value: '0' }, '— bez bedýnky —'),
-      Array.from({ length: S.maxCrate }, (_, i) => h('option', { value: String(i + 1) }, crateLabel(i + 1))));
+      crateNums().map((n) => h('option', { value: String(n) }, crateLabel(n) + (crateInfo(n).name ? ' · ' + crateInfo(n).name : ''))));
     crateSel.value = String(w.crate || 0);
     crateSel.addEventListener('change', () => { w.crate = Number(crateSel.value); });
     const qtyInp = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: String(w.qty) });
@@ -1504,16 +1508,66 @@ function renderCrates() {
   const sum = (c) => m[c].reduce((a, x) => a + x.n, 0);
   const inCrates = nums.reduce((a, c) => a + sum(c), 0);
   $('#totals').textContent = nums.length + ' bedýnek · ' + inCrates + ' ks v bedýnkách' + (m[0].length ? ' · ' + sum(0) + ' ks bez bedýnky' : '');
-  const empty = Array.from({ length: S.maxCrate }, (_, i) => i + 1).filter((c) => !m[c] || !m[c].length);
+  const empty = crateNums().filter((c) => !m[c] || !m[c].length);
   const card = (c) => h('button', { class: 'crate-card' + (c === 0 ? ' none' : ''), onclick: () => openCrate(c) },
     h('div', { class: 'cc-name' }, c === 0 ? 'Bez bedýnky' : crateLabel(c)),
+    c > 0 && crateInfo(c).name ? h('div', { class: 'cc-sub' }, crateInfo(c).name) : null,
     h('div', { class: 'cc-ks' }, sum(c) + ' ks'),
     h('div', { class: 'cc-sub' }, m[c].length + (m[c].length === 1 ? ' položka' : m[c].length < 5 ? ' položky' : ' položek')));
-  const out = [];
+  const out = [h('button', { class: 'secondary wide', style: 'margin-bottom:10px', onclick: () => openCrateForm(null) }, '➕ Nová bedýnka')];
   if (!nums.length && !m[0].length) out.push(h('div', { class: 'empty' }, 'Zatím není nic ve skladu.'));
   else out.push(h('div', { class: 'crate-cards' }, nums.map(card), m[0].length ? card(0) : null));
-  if (nums.length && empty.length) out.push(h('div', { class: 'muted small', style: 'padding:12px' }, 'Prázdné bedýnky: ' + empty.map(crateLabel).join(', ')));
+  if (empty.length) {
+    out.push(h('div', { class: 'muted small', style: 'padding:12px 0 6px' }, 'Prázdné bedýnky (klepnutím upravíš nebo smažeš):'));
+    out.push(h('div', { class: 'empty-crates' }, empty.map((c) => h('button', { class: 'secondary mini', onclick: () => openCrate(c) }, crateLabel(c) + (crateInfo(c).name ? ' · ' + crateInfo(c).name : '')))));
+  }
   $('#list').replaceChildren(...out);
+}
+
+// formulář nové (c = null) nebo upravované bedýnky: číslo, název, poznámka; smazat jde jen prázdnou
+function openCrateForm(c, done) {
+  const cur = c ? crateInfo(c) : null;
+  const next = crateNums().reduce((m, n) => Math.max(m, n), 0) + 1;
+  const num = h('input', { type: 'number', inputmode: 'numeric', min: '1', max: '9999', step: '1', placeholder: String(next) });
+  const name = h('input', { type: 'text', maxlength: '40', placeholder: 'např. Mikiny zima', value: cur ? cur.name : '' });
+  const note = h('textarea', { maxlength: '200', rows: '2', placeholder: 'např. police vlevo' }, cur ? cur.note : '');
+  const errBox = h('div');
+  let sheet;
+  const fail = (e) => { errBox.replaceChildren(h('div', { class: 'errbox' }, (e && e.message) || 'Chyba.')); };
+  const save = async () => {
+    try {
+      let r;
+      if (c) r = await api('crateEdit', { num: c, name: name.value, note: note.value });
+      else r = await api('crateNew', { num: num.value.trim() === '' ? undefined : num.value, name: name.value, note: note.value });
+      S.crates = normState({ crates: r.crates }).crates; persist();
+      toast(c ? 'Bedýnka uložena.' : 'Vytvořena bedýnka ' + crateLabel(r.n) + '.');
+      sheet.close();
+      if (done) done();
+      if (view === 'list') renderList();
+    } catch (e) { if (e && e.code === 'AUTH') handleError(e); else fail(e); }
+  };
+  const del = async () => {
+    try {
+      const r = await api('crateDelete', { num: c });
+      S.crates = normState({ crates: r.crates }).crates; persist();
+      toast('Bedýnka ' + crateLabel(c) + ' smazána.');
+      sheet.close();
+      if (done) done();
+      if (view === 'list') renderList();
+    } catch (e) { if (e && e.code === 'AUTH') handleError(e); else fail(e); }
+  };
+  sheet = openSheet([
+    h('h2', null, c ? 'Upravit bedýnku ' + crateLabel(c) : 'Nová bedýnka'),
+    c ? null : h('label', null, 'Číslo (prázdné = další volné: H' + next + ')'),
+    c ? null : num,
+    h('label', null, 'Název (nepovinné)'), name,
+    h('label', null, 'Poznámka (nepovinné)'), note,
+    errBox,
+    h('div', { class: 'actions' },
+      h('button', { class: 'secondary', onclick: () => sheet.close() }, 'Zrušit'),
+      h('button', { onclick: save }, c ? 'Uložit' : 'Vytvořit')),
+    c ? h('button', { class: 'ghost wide', style: 'color:#b91c1c', onclick: del }, 'Smazat bedýnku (jen prázdnou)') : null
+  ], { sticky: true });
 }
 
 function openCrate(c) {
@@ -1526,7 +1580,8 @@ function openCrate(c) {
     const sorted = rows.slice().sort((a, b) => sortedItems([a.it, b.it])[0] === a.it ? -1 : 1);
     sheet.replace([
       h('h2', null, c === 0 ? 'Zboží bez bedýnky' : 'Bedýnka ' + crateLabel(c)),
-      h('div', { class: 'muted' }, total + ' ks · ' + rows.length + ' položek'),
+      h('div', { class: 'muted' }, (c > 0 && crateInfo(c).name ? crateInfo(c).name + ' · ' : '') + total + ' ks · ' + rows.length + ' položek'),
+      c > 0 && crateInfo(c).note ? h('div', { class: 'muted small' }, crateInfo(c).note) : null,
       h('div', { class: 'picker-list' }, sorted.length ? sorted.map((x) =>
         h('div', { class: 'item', style: 'margin:0', onclick: () => openDetail(x.it.ean, { onClose: () => { if (sheet) draw(); } }) },
           thumbEl(x.it, 160),
@@ -1537,7 +1592,9 @@ function openCrate(c) {
             h('div', { class: 'badge' }, x.n),
             h('button', { class: 'fixed secondary mini', onclick: (ev) => { ev.stopPropagation(); moving = x; draw(); } }, 'Přesunout')))
       ) : h('div', { class: 'empty' }, 'Bedýnka je prázdná.')),
-      h('div', { class: 'actions' }, h('button', { class: 'secondary', onclick: () => sheet.close() }, 'Zavřít'))
+      h('div', { class: 'actions' },
+        c > 0 ? h('button', { class: 'secondary', onclick: () => openCrateForm(c, () => { if (!S.crates.some((x) => x.n === c)) sheet.close(); else draw(); }) }, 'Upravit bedýnku') : null,
+        h('button', { class: 'secondary', onclick: () => sheet.close() }, 'Zavřít'))
     ]);
   };
   const drawMove = () => {
@@ -1555,7 +1612,7 @@ function openCrate(c) {
         moving = null; draw();
       } catch (e) { handleError(e); }
     };
-    const grid = h('div', { class: 'crate-grid' }, Array.from({ length: S.maxCrate }, (_, i) => i + 1).filter((n) => n !== c).map((n) =>
+    const grid = h('div', { class: 'crate-grid' }, crateNums().filter((n) => n !== c).map((n) =>
       h('button', { class: 'crate' + (x.it.crates[n] ? ' has' : ''), onclick: () => go(n) }, crateLabel(n), x.it.crates[n] ? h('small', null, '×' + x.it.crates[n]) : null)));
     sheet.replace([
       h('h2', null, 'Přesunout z ' + (c === 0 ? 'nezařazených' : crateLabel(c))),
@@ -1576,7 +1633,7 @@ function crateEditor(it, onSaved) {
   const box = h('div');
   const status = h('div');
   const rows = h('div');
-  const addSel = h('select', null, Array.from({ length: S.maxCrate }, (_, i) => h('option', { value: String(i + 1) }, crateLabel(i + 1))));
+  const addSel = h('select', null, crateNums().map((n) => h('option', { value: String(n) }, crateLabel(n) + (crateInfo(n).name ? ' · ' + crateInfo(n).name : ''))));
   const addNum = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: '1', style: 'max-width:90px' });
   const sum = () => Object.values(cr).reduce((a, n) => a + n, 0);
   const draw = () => {
