@@ -1161,19 +1161,16 @@ function startWizard(o) {
     };
     inp.addEventListener('input', drawChips);
     drawChips();
-    const matSel = S.mats.length ? h('select', { id: 'w-mat' },
-      h('option', { value: '' }, '— bez materiálu —'),
-      S.mats.map((m) => h('option', { value: m }, m))) : null;
-    if (matSel) matSel.value = S.mats.includes(w.mat) ? w.mat : '';
+    const matSel = matPicker(w.mat, 'w-mat');
     return [
       h('label', null, 'Barva'), inp, chipBox,
-      matSel ? [h('label', null, 'Materiál (nepovinné)'), matSel] : null,
+      [h('label', null, 'Materiál (nepovinné)'), matSel.box],
       nav(() => {
         let v = inp.value.trim();
         if (!v) { err = 'Vyplň barvu.'; return draw(); }
         const known = colors.find((c) => c.key === v.toLowerCase());
         w.barva = known ? known.label : v;     // sjednotí velká/malá písmena s existující barvou
-        w.mat = matSel ? matSel.value : '';
+        w.mat = matSel.get();
         next();
       })];
   }
@@ -1787,8 +1784,7 @@ function openDetail(ean, opts) {
     const barva = h('input', { value: it.barva });
     const velSel = h('select', null, S.sizes.map((s) => h('option', { value: s }, s)));
     velSel.value = it.velikost;
-    const matSel = h('select', null, h('option', { value: '' }, '— bez materiálu —'), S.mats.map((m) => h('option', { value: m }, m)));
-    matSel.value = S.mats.includes(it.mat) ? it.mat : '';
+    const matSel = matPicker(it.mat);
     const noteArea = h('textarea', { maxlength: '500', placeholder: 'Poznámka k tomuto zboží' }, it.note || '');
     const prev = h('img', { class: 'photo-prev', alt: '', style: 'display:none', referrerpolicy: 'no-referrer' });
     const showPrev = () => { const u = e.photo || (e.removePhoto ? '' : thumbUrl(it, 800)); prev.style.display = u ? 'block' : 'none'; if (u) prev.src = u; };
@@ -1840,7 +1836,7 @@ function openDetail(ean, opts) {
       h('label', null, 'Kód (EAN)'), eanInp,
       h('div', { class: 'muted small' }, 'Změní se jen kód. Stav, fotka a bedýnky zůstanou. Kód musí být nový.'),
       h('label', null, 'Typ'), typSel,
-      S.mats.length ? [h('label', null, 'Materiál'), matSel] : null,
+      [h('label', null, 'Materiál'), matSel.box],
       h('label', null, 'Barva'), barva,
       h('label', null, 'Velikost'), velSel,
       h('label', null, 'Poznámka (jen k tomuto EAN)'), noteArea,
@@ -1851,7 +1847,7 @@ function openDetail(ean, opts) {
           try {
             const newEan = eanInp.value.trim();
             const payload = { ean, newEan: newEan || undefined, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, note: noteArea.value.trim(), photo: e.photo || undefined, photo2: e.photo2 || undefined, removePhoto2: e.removePhoto2 && !e.photo2 ? true : undefined, photo3: e.photo3 || undefined, removePhoto3: e.removePhoto3 && !e.photo3 ? true : undefined, removeDmg: e.removeDmg.filter((x) => !String(x).startsWith('tmp')).length ? e.removeDmg.filter((x) => !String(x).startsWith('tmp')) : undefined };
-            if (S.mats.length) payload.mat = matSel.value;
+            payload.mat = matSel.get();
             const r = await api('update', payload);
             S.types = r.types;
             if (r.item.ean !== ean) {          // změnil se kód: přesunout záznam i náhled
@@ -2002,6 +1998,40 @@ function boot() {
 /* ---------------- číselná pole s tlačítky − / + ---------------- */
 
 // Každé <input type=number> se po vložení do stránky obalí tlačítky − a +. Jde dál psát číslo ručně.
+/* ---------------- materiál: rozbalovací seznam s možností přidat nový ---------------- */
+
+const NEW_MAT = '__new__';
+
+// Vrací { box, get }: box je výběr + (po zvolení „Nový materiál…“) pole pro název. get() vrací vybraný materiál ('' = žádný).
+function matPicker(current, id) {
+  const sel = h('select', id ? { id } : null);
+  const fill = (val) => {
+    sel.replaceChildren(h('option', { value: '' }, '— bez materiálu —'),
+      ...S.mats.map((m) => h('option', { value: m }, m)),
+      h('option', { value: NEW_MAT }, '➕ Nový materiál…'));
+    sel.value = S.mats.includes(val) ? val : '';
+  };
+  fill(current);
+  const nameIn = h('input', { type: 'text', maxlength: '60', placeholder: 'např. 70% bavlna, 30% polyester' });
+  const msg = h('div', { class: 'muted small' });
+  const addBtn = h('button', { type: 'button', class: 'secondary', onclick: async () => {
+    const v = nameIn.value.trim();
+    if (!v) { msg.textContent = 'Zadej název materiálu.'; return; }
+    try {
+      const r = await api('matNew', { name: v });
+      S.mats = r.mats; persist();
+      nameIn.value = ''; msg.textContent = '';
+      row.style.display = 'none';
+      fill(r.name);
+      toast('Materiál přidán: ' + r.name);
+    } catch (e) { if (e && e.code === 'AUTH') handleError(e); else msg.textContent = (e && e.message) || 'Chyba.'; }
+  } }, 'Přidat');
+  const row = h('div', { style: 'display:none;margin-top:8px' }, nameIn, h('div', { style: 'display:flex;gap:8px;margin-top:6px' }, addBtn,
+    h('button', { type: 'button', class: 'ghost', onclick: () => { row.style.display = 'none'; sel.value = ''; } }, 'Zrušit')), msg);
+  sel.addEventListener('change', () => { row.style.display = sel.value === NEW_MAT ? 'block' : 'none'; if (sel.value === NEW_MAT) nameIn.focus(); });
+  return { box: h('div', null, sel, row), get: () => (sel.value === NEW_MAT ? '' : sel.value) };
+}
+
 function wrapNumber(inp) {
   if (inp.dataset.stepped || !inp.parentNode) return;
   inp.dataset.stepped = '1';
