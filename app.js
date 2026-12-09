@@ -67,6 +67,7 @@ let filterTyp = localStorage.getItem(LS_FILTER) || '';
 let lastLoad = 0;
 const dmgThumbs = {};         // id fotky poškození -> dataURL (čerstvě pořízené)
 const MAX_DMG = 5;
+const thumbs4 = {};           // ean -> dataURL čerstvé fotky materiálu (štítku)
 const thumbs3 = {};           // ean -> dataURL čerstvé fotky vnitřku
 const thumbs2 = {};           // ean -> dataURL čerstvé fotky zezadu
 const thumbs = {};            // ean -> dataURL čerstvě pořízené fotky (jen v paměti)
@@ -274,6 +275,12 @@ function thumbDmg(id, size) {
   return '';
 }
 
+function thumbUrl4(it, size) {
+  if (thumbs4[it.ean]) return thumbs4[it.ean];
+  if (it.foto4) return 'https://drive.google.com/thumbnail?id=' + encodeURIComponent(it.foto4) + '&sz=w' + (size || 240);
+  return '';
+}
+
 function thumbEl(it, size) {
   const url = thumbUrl(it, size);
   const box = h('div', { class: 'thumb' });
@@ -327,9 +334,9 @@ const queryWords = (q) => String(q || '').toLowerCase().split(/\s+/).filter(Bool
 /* ---------------- fotka ve velkém ---------------- */
 
 function openPhoto(it, which) {
-  const urls = [thumbUrl(it, 1600), thumbUrl2(it, 1600), thumbUrl3(it, 1600)];
-  const names = ['zepředu', 'zezadu', 'vnitřek'];
-  const idx = [0, 1, 2].filter((i) => urls[i]);
+  const urls = [thumbUrl(it, 1600), thumbUrl2(it, 1600), thumbUrl3(it, 1600), thumbUrl4(it, 1600)];
+  const names = ['zepředu', 'zezadu', 'vnitřek', 'materiál'];
+  const idx = [0, 1, 2, 3].filter((i) => urls[i]);
   if (!idx.length) return;
   const start = Math.max(0, idx.indexOf(which));
   openGallery(idx.map((i) => urls[i]), idx.map((i) => names[i]), itemName(it) + ' · vel. ' + it.velikost, start);
@@ -1104,6 +1111,7 @@ function startWizard(o) {
     photo: '', photoId: from && from.foto ? from.foto : '', fromThumb: from ? thumbUrl(from, 600) : '',
     photo2: '', photo2Id: from && from.foto2 ? from.foto2 : '', fromThumb2: from ? thumbUrl2(from, 600) : '', noPhoto2: false,
     photo3: '', photo3Id: from && from.foto3 ? from.foto3 : '', fromThumb3: from ? thumbUrl3(from, 600) : '',
+    photo4: '', photo4Id: from && from.foto4 ? from.foto4 : '', fromThumb4: from ? thumbUrl4(from, 600) : '',
     dmg: [],
     noPhoto: false, qty: pendingQty || 1
   };
@@ -1213,7 +1221,7 @@ function startWizard(o) {
     refresh();
     // volitelné další fotky (zezadu, vnitřek)
     const extra = (n, label, labelCap) => {
-      const k = n === 2 ? 'photo2' : 'photo3', kid = k + 'Id', kth = n === 2 ? 'fromThumb2' : 'fromThumb3';
+      const k = 'photo' + n, kid = k + 'Id', kth = 'fromThumb' + n;
       const f = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
       const pv = h('img', { class: 'photo-prev', alt: '', referrerpolicy: 'no-referrer' });
       const mg = h('div', { class: 'muted small', style: 'margin:6px 0' });
@@ -1258,7 +1266,7 @@ function startWizard(o) {
       finally { setBusy(-1); }
     });
     rfD();
-    const back = [extra(2, 'zezadu'), extra(3, 'vnitřek'), dmgBox];
+    const back = [extra(2, 'zezadu'), extra(3, 'vnitřek'), extra(4, 'materiál (štítek)'), dmgBox];
     return [prev, msgEl, file,
       h('button', { class: 'secondary wide', onclick: () => file.click() }, w.photo || w.photoId ? '📷 Vyfotit znovu' : '📷 Vyfotit'),
       back,
@@ -1301,16 +1309,18 @@ function startWizard(o) {
           photo: w.photo || undefined, photoId: !w.photo && w.photoId ? w.photoId : undefined,
           photo2: w.photo2 || undefined, photo2Id: !w.photo2 && w.photo2Id ? w.photo2Id : undefined,
           photo3: w.photo3 || undefined, photo3Id: !w.photo3 && w.photo3Id ? w.photo3Id : undefined,
+          photo4: w.photo4 || undefined, photo4Id: !w.photo4 && w.photo4Id ? w.photo4Id : undefined,
           damage: w.dmg.length ? w.dmg.slice() : undefined
         };
         if (!S.types.includes(w.typ)) S.types.push(w.typ);
         if (w.photo) thumbs[code] = w.photo;
         if (w.photo2) thumbs2[code] = w.photo2;
         if (w.photo3) thumbs3[code] = w.photo3;
+        if (w.photo4) thumbs4[code] = w.photo4;
         const tmpDmg = w.dmg.map((u, i) => { const id = 'tmp' + Date.now() + '_' + i; dmgThumbs[id] = u; return id; });
         if (w.crate) localStorage.setItem(LS_CRATE, String(w.crate));
         const it = upsertItem({ ean: code, typ: w.typ, mat: w.mat, barva: w.barva, velikost: w.velikost, ks: w.qty,
-          crates: w.crate ? { [w.crate]: w.qty } : {}, note: w.note.trim(), foto: !w.photo && w.photoId ? w.photoId : '', foto2: !w.photo2 && w.photo2Id ? w.photo2Id : '', foto3: !w.photo3 && w.photo3Id ? w.photo3Id : '', dmg: tmpDmg, updated: '' });
+          crates: w.crate ? { [w.crate]: w.qty } : {}, note: w.note.trim(), foto: !w.photo && w.photoId ? w.photoId : '', foto2: !w.photo2 && w.photo2Id ? w.photo2Id : '', foto3: !w.photo3 && w.photo3Id ? w.photo3Id : '', foto4: !w.photo4 && w.photo4Id ? w.photo4Id : '', dmg: tmpDmg, updated: '' });
         toast('Založeno: ' + itemName(it) + ', ' + it.velikost + ' (' + it.ks + ' ks)');
         if (batch && w.crate === batch.crate) { batch.count += it.ks; updateBatchBar(); }
         sheet.close();
@@ -1321,11 +1331,12 @@ function startWizard(o) {
             if (thumbs[code]) { thumbs[r.item.ean] = thumbs[code]; delete thumbs[code]; }
             if (thumbs2[code]) { thumbs2[r.item.ean] = thumbs2[code]; delete thumbs2[code]; }
             if (thumbs3[code]) { thumbs3[r.item.ean] = thumbs3[code]; delete thumbs3[code]; }
+            if (thumbs4[code]) { thumbs4[r.item.ean] = thumbs4[code]; delete thumbs4[code]; }
             removeItem(code); upsertItem(r.item);
           } else if (opPending === 0) upsertItem(r.item);
-          else upsertItem({ ean: code, foto: r.item.foto, foto2: r.item.foto2 || '', foto3: r.item.foto3 || '', dmg: r.item.dmg || [], updated: r.item.updated });
+          else upsertItem({ ean: code, foto: r.item.foto, foto2: r.item.foto2 || '', foto3: r.item.foto3 || '', foto4: r.item.foto4 || '', dmg: r.item.dmg || [], updated: r.item.updated });
         }).catch((e) => {
-          removeItem(code); delete thumbs[code]; delete thumbs2[code]; delete thumbs3[code];
+          removeItem(code); delete thumbs[code]; delete thumbs2[code]; delete thumbs3[code]; delete thumbs4[code];
           toast('Zboží ' + itemName(it) + ' (' + it.velikost + ') se nepodařilo uložit: ' + ((e && e.message) || 'chyba') + ' Založ ho prosím znovu.', true);
           resync();
         });
@@ -1680,9 +1691,9 @@ function openDetail(ean, opts) {
     const it = find();
     if (!it) { sheet.close(); return; }
     const big = thumbUrl(it, 800);
-    const bigs = [thumbUrl(it, 800), thumbUrl2(it, 800), thumbUrl3(it, 800)];
-    const capt = ['Zepředu', 'Zezadu', 'Vnitřek'];
-    const have = [0, 1, 2].filter((x) => bigs[x]);
+    const bigs = [thumbUrl(it, 800), thumbUrl2(it, 800), thumbUrl3(it, 800), thumbUrl4(it, 800)];
+    const capt = ['Zepředu', 'Zezadu', 'Vnitřek', 'Materiál'];
+    const have = [0, 1, 2, 3].filter((x) => bigs[x]);
     const mkImg = (x) => h('img', { class: 'photo-prev zoomable', src: bigs[x], alt: '', referrerpolicy: 'no-referrer', onclick: () => openPhoto(it, x), onerror: (ev) => { ev.target.style.display = 'none'; } });
     const num = h('input', { type: 'number', inputmode: 'numeric', min: '0', step: '1', value: String(it.ks) });
     const adjust = async (d, btn) => {
@@ -1777,7 +1788,7 @@ function openDetail(ean, opts) {
   const drawEdit = () => {
     view = 'edit';
     const it = find();
-    const e = { photo: '', removePhoto: false, photo2: '', removePhoto2: false, photo3: '', removePhoto3: false, removeDmg: [] };
+    const e = { photo: '', removePhoto: false, photo2: '', removePhoto2: false, photo3: '', removePhoto3: false, photo4: '', removePhoto4: false, removeDmg: [] };
     const typSel = h('select', null, S.types.map((t) => h('option', { value: t }, t)));
     typSel.value = it.typ;
     const eanInp = h('input', { value: it.ean, autocomplete: 'off', inputmode: 'text' });
@@ -1796,7 +1807,7 @@ function openDetail(ean, opts) {
       catch (x) { toast('Fotku se nepodařilo zpracovat.', true); } finally { setBusy(-1); }
     });
     const extra = (n, label) => {
-      const k = 'photo' + n, rk = 'removePhoto' + n, tu = n === 2 ? thumbUrl2 : thumbUrl3;
+      const k = 'photo' + n, rk = 'removePhoto' + n, tu = [null, null, thumbUrl2, thumbUrl3, thumbUrl4][n];
       const pv = h('img', { class: 'photo-prev', alt: '', style: 'display:none', referrerpolicy: 'no-referrer' });
       const f = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true });
       const b = h('button', { class: 'secondary wide', style: 'margin-top:8px', type: 'button', onclick: () => f.click() });
@@ -1815,7 +1826,7 @@ function openDetail(ean, opts) {
       });
       return h('div', { class: 'photo2' }, h('label', { style: 'margin-top:0' }, 'Fotka ' + label + ' (nepovinné)'), pv, f, b, d);
     };
-    const extra2 = extra(2, 'zezadu'), extra3 = extra(3, 'vnitřek');
+    const extra2 = extra(2, 'zezadu'), extra3 = extra(3, 'vnitřek'), extra4 = extra(4, 'materiál (štítek)');
     const dmgEdit = h('div', { class: 'photo2' });
     const rfDe = () => {
       const ids = (it.dmg || []).filter((id) => !e.removeDmg.includes(id));
@@ -1829,24 +1840,24 @@ function openDetail(ean, opts) {
     const errBox = h('div');
     sheet.replace([
       h('h2', null, 'Upravit zboží'),
-      h('label', { style: 'margin-top:0' }, 'Fotka zepředu'),
-      prev, file,
-      h('button', { class: 'secondary wide', style: 'margin-top:8px', onclick: () => file.click() }, '📷 Nová fotka'),
-      extra2, extra3, dmgEdit,
-      h('label', null, 'Kód (EAN)'), eanInp,
-      h('div', { class: 'muted small' }, 'Změní se jen kód. Stav, fotka a bedýnky zůstanou. Kód musí být nový.'),
-      h('label', null, 'Typ'), typSel,
+      h('label', { style: 'margin-top:0' }, 'Typ'), typSel,
       [h('label', null, 'Materiál'), matSel.box],
       h('label', null, 'Barva'), barva,
       h('label', null, 'Velikost'), velSel,
+      h('label', null, 'Fotka zepředu'),
+      prev, file,
+      h('button', { class: 'secondary wide', style: 'margin-top:8px', onclick: () => file.click() }, '📷 Nová fotka'),
+      extra2, extra3, extra4, dmgEdit,
       h('label', null, 'Poznámka (jen k tomuto EAN)'), noteArea,
+      h('label', null, 'Kód (EAN)'), eanInp,
+      h('div', { class: 'muted small' }, 'Změní se jen kód. Stav, fotka a bedýnky zůstanou. Kód musí být nový.'),
       errBox,
       h('div', { class: 'actions' },
         h('button', { onclick: async (ev) => {
           const b = ev.currentTarget; b.disabled = true;
           try {
             const newEan = eanInp.value.trim();
-            const payload = { ean, newEan: newEan || undefined, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, note: noteArea.value.trim(), photo: e.photo || undefined, photo2: e.photo2 || undefined, removePhoto2: e.removePhoto2 && !e.photo2 ? true : undefined, photo3: e.photo3 || undefined, removePhoto3: e.removePhoto3 && !e.photo3 ? true : undefined, removeDmg: e.removeDmg.filter((x) => !String(x).startsWith('tmp')).length ? e.removeDmg.filter((x) => !String(x).startsWith('tmp')) : undefined };
+            const payload = { ean, newEan: newEan || undefined, typ: typSel.value, barva: barva.value.trim(), velikost: velSel.value, note: noteArea.value.trim(), photo: e.photo || undefined, photo2: e.photo2 || undefined, removePhoto2: e.removePhoto2 && !e.photo2 ? true : undefined, photo3: e.photo3 || undefined, removePhoto3: e.removePhoto3 && !e.photo3 ? true : undefined, photo4: e.photo4 || undefined, removePhoto4: e.removePhoto4 && !e.photo4 ? true : undefined, removeDmg: e.removeDmg.filter((x) => !String(x).startsWith('tmp')).length ? e.removeDmg.filter((x) => !String(x).startsWith('tmp')) : undefined };
             payload.mat = matSel.get();
             const r = await api('update', payload);
             S.types = r.types;
@@ -1855,6 +1866,7 @@ function openDetail(ean, opts) {
               if (thumbs[ean]) { thumbs[r.item.ean] = thumbs[ean]; delete thumbs[ean]; }
               if (thumbs2[ean]) { thumbs2[r.item.ean] = thumbs2[ean]; delete thumbs2[ean]; }
               if (thumbs3[ean]) { thumbs3[r.item.ean] = thumbs3[ean]; delete thumbs3[ean]; }
+              if (thumbs4[ean]) { thumbs4[r.item.ean] = thumbs4[ean]; delete thumbs4[ean]; }
               ean = r.item.ean;
             }
             if (e.photo) thumbs[ean] = e.photo;
@@ -1862,6 +1874,8 @@ function openDetail(ean, opts) {
             else if (e.removePhoto2) delete thumbs2[ean];
             if (e.photo3) thumbs3[ean] = e.photo3;
             else if (e.removePhoto3) delete thumbs3[ean];
+            if (e.photo4) thumbs4[ean] = e.photo4;
+            else if (e.removePhoto4) delete thumbs4[ean];
             upsertItem(r.item);
             toast('Uloženo.');
             draw();
