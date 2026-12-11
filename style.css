@@ -191,3 +191,9 @@ button.mini { min-height: 34px; padding: 4px 10px; font-size: 13px; }
 .dmg-cell img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 12px; background: #e5e7eb; display: block; }
 .dmg-x { position: absolute; top: 4px; right: 4px; width: 32px; height: 32px; min-height: 0; padding: 0; border-radius: 16px; background: rgba(0,0,0,.65); color: #fff; font-size: 16px; }
 .empty-crates { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.sub.listed { color: #0b6b3a; }
+.listing-box { margin: 12px 0; padding: 10px 12px; border: 1px solid #d8dde3; border-radius: 10px; }
+.listing-box h3 { margin: 0 0 6px; font-size: 1rem; }
+.listing-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid #eceff2; }
+.listing-form select, .listing-form input { width: 100%; }

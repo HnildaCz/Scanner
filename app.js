@@ -48,7 +48,10 @@ function normState(st) {
     maxCrate: st.maxCrate || 32,
     crates: (st.crates && st.crates.length ? st.crates : Array.from({ length: st.maxCrate || 32 }, (_, i) => ({ n: i + 1 })))
       .map((c) => ({ n: Number(c.n), name: c.name || '', note: c.note || '' })).sort((a, b) => a.n - b.n),
-    packs: (st.packs || []).map((p) => ({ name: p.name, dim: p.dim || '', qty: Number(p.qty) || 0, min: Number(p.min) || 0 }))
+    packs: (st.packs || []).map((p) => ({ name: p.name, dim: p.dim || '', qty: Number(p.qty) || 0, min: Number(p.min) || 0 })),
+    listings: (st.listings || []).map((l) => ({ id: l.id, ean: l.ean, who: l.who || '', where: l.where || '', date: l.date || '', qty: Number(l.qty) || 0 })),
+    whos: st.whos || [],
+    wheres: st.wheres || []
   };
 }
 
@@ -298,6 +301,15 @@ const itemName = (it) => it.typ + ' · ' + it.barva;
 const cratesOf = (it) => Object.keys(it.crates || {}).map(Number).filter((c) => it.crates[c] > 0).sort((a, b) => a - b);
 const cratesSum = (it) => cratesOf(it).reduce((a, c) => a + it.crates[c], 0);
 const cratesText = (it) => cratesOf(it).map((c) => crateLabel(c) + '×' + it.crates[c]).join(' ');
+const listingsOf = (ean) => S.listings.filter((l) => l.ean === ean);
+const exposedSum = (ean) => listingsOf(ean).reduce((a, l) => a + l.qty, 0);
+const czDate = (d) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d || ''); return m ? Number(m[3]) + '. ' + Number(m[2]) + '. ' + m[1] : (d || ''); };
+// jedna řádka do přehledu: „📣 2 ks · Vinted (Hnilda); 1 ks · Bazoš (Jana)“
+const listingsText = (ean) => { const l = listingsOf(ean); return l.length ? '📣 ' + l.map((x) => x.qty + ' ks · ' + x.where + ' (' + x.who + ')').join('; ') : ''; };
+function warnExposed(it) {
+  const ex = exposedSum(it.ean);
+  if (ex > it.ks) toast('Pozor: skladem je ' + it.ks + ' ks, ale vystaveno je ' + ex + ' ks. Sundej vystavení v detailu zboží.', true);
+}
 const subText = (it) => [it.mat, cratesText(it), it.ean].filter(Boolean).join(' · ');
 
 function upsertItem(it) {
@@ -634,6 +646,7 @@ async function handleCode(ean, delta) {
     if (local && !(delta === -1 && local.ks < 1)) {
       // okamžitá odezva: změna se zobrazí hned, na server jde na pozadí
       const upd = applyLocal(ean, delta, crate, 1);
+      if (delta === -1) warnExposed(upd);
       if (crate && delta === 1) localStorage.setItem(LS_CRATE, String(crate));
       const pending = enqueue('scan', { ean, delta, crate: crate || undefined });
       showResult(upd, delta, { crate, pending });
@@ -767,6 +780,7 @@ function showResult(it, delta, o) {   // eslint-disable-line no-param-reassign
     if (out && o.crate && (it.crates[o.crate] || 0) < n) { toast('V bedýnce ' + crateLabel(o.crate) + ' není dost kusů. Změň bedýnku.', true); return; }
     if (out && !o.crate && it.ks - cratesSum(it) < n) { toast('Tolik kusů mimo bedýnky není. Změň bedýnku.', true); return; }
     it = applyLocal(it.ean, out ? -1 : 1, o.crate, n);
+    if (out) warnExposed(it);
     done += n;
     if (o.crate && !out) localStorage.setItem(LS_CRATE, String(o.crate));
     ksEl.textContent = it.ks + ' ks';
@@ -1393,7 +1407,8 @@ function renderList() {
       thumbEl(it, 160),
       h('div', { class: 'main' },
         h('div', { class: 'name' }, it.barva + ' · vel. ' + it.velikost),
-        h('div', { class: 'sub' }, subText(it))),
+        h('div', { class: 'sub' }, subText(it)),
+        listingsOf(it.ean).length ? h('div', { class: 'sub listed' }, listingsText(it.ean)) : null),
       h('div', { class: 'badge' + (it.ks === 0 ? ' zero' : '') }, it.ks)));
   });
   if (all.length > shown.length) {
@@ -1682,6 +1697,64 @@ function crateEditor(it, onSaved) {
   return box;
 }
 
+// výběr z číselníku (jména / místa) s možností „➕ Nové…“; get() vrací zvolený text ('' = nic)
+function namePicker(list, current, newLabel, ph) {
+  const sel = h('select');
+  const fill = (val) => {
+    sel.replaceChildren(h('option', { value: '' }, '— vyber —'), ...list.map((m) => h('option', { value: m }, m)), h('option', { value: '__new__' }, newLabel));
+    sel.value = list.includes(val) ? val : '';
+  };
+  fill(current);
+  const nameIn = h('input', { type: 'text', maxlength: '40', placeholder: ph, style: 'display:none;margin-top:6px' });
+  sel.addEventListener('change', () => { nameIn.style.display = sel.value === '__new__' ? 'block' : 'none'; if (sel.value === '__new__') nameIn.focus(); });
+  return { box: h('div', null, sel, nameIn), get: () => (sel.value === '__new__' ? nameIn.value.trim() : sel.value) };
+}
+
+const LS_WHO = 'sklad_last_who', LS_WHERE = 'sklad_last_where';
+
+// Vystaveno: kdo, kde, kdy a kolik kusů; evidence se ukládá do listu Vystavení
+function listingSection(it, redraw) {
+  const list = listingsOf(it.ean);
+  const ex = exposedSum(it.ean);
+  const rows = list.map((l) => h('div', { class: 'listing-row' },
+    h('div', null, h('b', null, l.qty + ' ks'), ' · ' + l.where + ' · ' + l.who, h('div', { class: 'muted small' }, 'od ' + czDate(l.date))),
+    h('button', { class: 'ghost fixed', onclick: async (ev) => {
+      const b = ev.currentTarget; b.disabled = true;
+      try { const r = await api('listRemove', { id: l.id }); S.listings = normState({ listings: r.listings }).listings; persist(); renderList(); toast('Sundáno z vystavení.'); redraw(); }
+      catch (e) { b.disabled = false; handleError(e); }
+    } }, 'Sundat')));
+  const free = Math.max(it.ks - ex, 0);
+  const whoP = namePicker(S.whos, localStorage.getItem(LS_WHO) || '', '➕ Nové jméno…', 'jméno, kdo vystavil');
+  const whereP = namePicker(S.wheres, localStorage.getItem(LS_WHERE) || '', '➕ Nové místo…', 'např. Vinted');
+  const qty = h('input', { type: 'number', inputmode: 'numeric', min: '1', step: '1', value: '1' });
+  const date = h('input', { type: 'date', value: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10) });
+  const msg = h('div', { class: 'muted small', style: 'min-height:1.2em' });
+  const form = h('div', { class: 'listing-form', style: 'display:none' },
+    h('label', null, 'Kdo vystavil'), whoP.box,
+    h('label', null, 'Kde'), whereP.box,
+    h('div', { class: 'row' }, h('div', null, h('label', null, 'Kolik ks'), qty), h('div', null, h('label', null, 'Kdy'), date)),
+    msg,
+    h('button', { onclick: async (ev) => {
+      const b = ev.currentTarget;
+      const who = whoP.get(), where = whereP.get();
+      if (!who) { msg.textContent = 'Vyber nebo zadej, kdo vystavil.'; return; }
+      if (!where) { msg.textContent = 'Vyber nebo zadej, kde je zboží vystaveno.'; return; }
+      b.disabled = true;
+      try {
+        const r = await api('listAdd', { ean: it.ean, who, where, qty: Number(qty.value), date: date.value });
+        S.listings = normState({ listings: r.listings }).listings; S.whos = r.whos; S.wheres = r.wheres; persist();
+        localStorage.setItem(LS_WHO, who); localStorage.setItem(LS_WHERE, where);
+        renderList(); toast('Vystaveno.'); redraw();
+      } catch (e) { b.disabled = false; if (e && e.code === 'AUTH') handleError(e); else msg.textContent = (e && e.message) || 'Chyba.'; }
+    } }, 'Uložit vystavení'));
+  const open = h('button', { class: 'secondary', disabled: free > 0 ? undefined : 'disabled', onclick: () => { form.style.display = 'block'; open.style.display = 'none'; box.append(form); } }, '📣 Vystavit' + (free > 0 ? '' : ' (nic volného)'));
+  const box = h('div', { class: 'listing-box' },
+    h('h3', null, 'Vystaveno' + (ex ? ': ' + ex + ' ks' : '')),
+    rows.length ? rows : h('div', { class: 'muted small' }, 'Zatím nikde nevystaveno.'),
+    open);
+  return box;
+}
+
 function openDetail(ean, opts) {
   let sheet;
   let view = 'detail';
@@ -1721,6 +1794,7 @@ function openDetail(ean, opts) {
       have.length ? h('div', { class: 'muted small', style: 'text-align:center;margin-top:4px' }, '🔍 Klepnutím otevřeš fotku ve velkém') : null,
       h('h2', { style: 'margin-top:12px' }, itemName(it)),
       dmgSection(it),
+      listingSection(it, draw),
       h('dl', { class: 'kv' },
         h('dt', null, 'Velikost'), h('dd', null, it.velikost),
         it.mat ? [h('dt', null, 'Materiál'), h('dd', null, it.mat)] : null,
@@ -2017,20 +2091,71 @@ function boot() {
 
 const slug = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
 
-// Text inzerátu: název (typ, barva, velikost), parametry a obecná část. Před kopírováním jde text v okně upravit.
+// Rod a druh známých typů zboží (kvůli správným koncovkám v textu); neznámý typ dostane neutrální větu.
+// m = rod mužský, f = ženský, n = střední, p = množné číslo; 'bag' = nepoužité místo nenošené
+const TYP_GENDER = {
+  mikina: 'f', bunda: 'f', vesta: 'f', košile: 'f', čepice: 'f', sukně: 'f', kšiltovka: 'f', mikina2: 'f', blůza: 'f', halenka: 'f', bluza: 'f',
+  rolák: 'm', svetr: 'm', kabát: 'm', šátek: 'm', pulovr: 'm', župan: 'm', overal: 'm', plášť: 'm', šál: 'm', top: 'm', kardigan: 'm', cardigan: 'm',
+  tričko: 'n', triko: 'n', tílko: 'n', body: 'n', polo: 'n', pyžamo: 'n', 'polo tričko': 'n', 'tričko s dlouhým rukávem': 'n',
+  kalhoty: 'p', tepláky: 'p', kraťasy: 'p', džíny: 'p', legíny: 'p', šaty: 'p', ponožky: 'p', rukavice: 'p', šortky: 'p', punčocháče: 'p', plavky: 'p', 'softshellové kalhoty': 'p',
+  kabelka: 'f_bag', taška: 'f_bag', ledvinka: 'f_bag', batoh: 'm_bag', šusťáky: 'p'
+};
+
+function accNoun(typ, g) {
+  const t = typ.toLowerCase();
+  if (g === 'f') {
+    if (/ice$/.test(t)) return t.replace(/ice$/, 'ici');
+    if (/(ile|íle)$/.test(t)) return t.replace(/e$/, 'i');
+    if (/ně$/.test(t)) return t.replace(/ě$/, 'i');
+    if (/e$/.test(t)) return t.replace(/e$/, 'i');
+    if (/a$/.test(t)) return t.replace(/a$/, 'u');
+  }
+  return t;
+}
+
+// „černá“ -> „černé“ (v černé barvě); barva, kterou nelze takto skloňovat (khaki, bordó), se nechá beze změny
+function colourLoc(b) {
+  const c = String(b || '').trim().toLowerCase();
+  if (!c) return '';
+  if (/á(?![\p{L}])/u.test(c)) return (/^v/.test(c) ? 've ' : 'v ') + c.replace(/á(?![\p{L}])/gu, 'é') + ' barvě';
+  return 'v barvě ' + c;
+}
+
+// Věta s oslovením a nabídkou; tvary podle druhu zboží
+function adIntro(it) {
+  const typ = (it.typ || '').trim();
+  const g = TYP_GENDER[typ.toLowerCase()];
+  const size = it.velikost ? ' ve velikosti ' + it.velikost : '';
+  const col = it.barva ? ' ' + colourLoc(it.barva) : '';
+  let adj;
+  if (g) {
+    const base = g.replace('_bag', '');
+    const bag = /_bag$/.test(g);
+    const nenos = bag ? 'nepoužit' : 'nenošen';
+    const a = { f: ['novou', nenos + 'ou'], m: ['nový', nenos + 'ý'], n: ['nové', nenos + 'é'], p: ['nové', nenos + 'é'] }[base];
+    adj = a[0] + ', nikdy ' + a[1] + ' ' + accNoun(typ, base);
+    if (bag && base === 'm') adj = 'nový, nikdy nepoužitý ' + typ.toLowerCase();
+    return 'Dobrý den, nabízím k prodeji ' + adj + col + size + '.';
+  }
+  return 'Dobrý den, nabízím k prodeji nové, nikdy nenošené zboží' + (typ ? ' (' + typ.toLowerCase() + ')' : '') + col + size + '.';
+}
+
+// Titulek inzerátu (samostatné pole)
+function adTitle(it) {
+  const typ = it.typ || 'Zboží';
+  return typ + (it.barva ? ' ' + it.barva.toLowerCase() : '') + (it.velikost ? ', vel. ' + it.velikost : '');
+}
+
+// Text inzerátu: oslovení a nabídka, potom parametry zboží a obecná část. Před kopírováním jde text v okně upravit.
 function adText(it) {
   const typ = it.typ || 'Zboží';
-  const lines = [typ + (it.barva ? ' ' + it.barva : '') + (it.velikost ? ', vel. ' + it.velikost : ''), ''];
+  const lines = [adIntro(it) + ' Fotografie zachycují skutečný stav zboží.', ''];
   lines.push('Typ: ' + typ);
   if (it.barva) lines.push('Barva: ' + it.barva);
   if (it.velikost) lines.push('Velikost: ' + it.velikost);
   if (it.mat) lines.push('Materiál: ' + it.mat);
   lines.push('');
-  lines.push('Dobrý den,');
-  lines.push('');
-  lines.push('nabízím zboží: ' + typ.toLowerCase() + (it.barva ? ', barva ' + it.barva.toLowerCase() : '') + (it.velikost ? ', velikost ' + it.velikost : '') + (it.mat ? ', materiál ' + it.mat : '') + '. Fotografie zachycují skutečný stav zboží.');
-  if ((it.dmg || []).length) lines.push('Na zboží jsou drobné vady, které jsou vidět na přiložených fotkách.');
-  lines.push('');
+  if ((it.dmg || []).length) { lines.push('Na zboží jsou drobné vady, které jsou vidět na přiložených fotkách.'); lines.push(''); }
   lines.push('Zboží bylo delší dobu uskladněno, proto je doporučeno jej před prvním použitím vyprat.');
   lines.push('');
   lines.push('V případě dotazů se neváhejte ozvat.');
@@ -2078,6 +2203,7 @@ function openAd(it) {
   [['foto', 'zepredu', thumbs[it.ean]], ['foto2', 'zezadu', thumbs2[it.ean]], ['foto3', 'vnitrek', thumbs3[it.ean]], ['foto4', 'material', thumbs4[it.ean]]]
     .forEach(([k, nm, fresh]) => { if (it[k] || fresh) main.push({ id: it[k], name: base + '-' + nm, fresh }); });
   const dmgs = (it.dmg || []).map((id, i) => ({ id, name: base + '-poskozeni-' + (i + 1), fresh: dmgThumbs[id] }));
+  const title = h('input', { type: 'text', value: adTitle(it), style: 'width:100%' });
   const ta = h('textarea', { rows: '14', style: 'width:100%' }, adText(it));
   const msg = h('div', { class: 'muted small', style: 'margin:6px 0;min-height:1.2em' });
   let busy = false;
@@ -2088,13 +2214,15 @@ function openAd(it) {
     catch (e) { msg.textContent = 'Stahování selhalo: ' + ((e && e.message) || 'chyba'); }
     finally { busy = false; btn.disabled = false; }
   };
+  const copyTitleBtn = h('button', { class: 'secondary', onclick: async () => { msg.textContent = (await copyToClipboard(title.value)) ? 'Titulek zkopírován.' : 'Kopírování se nepovedlo, označ titulek a zkopíruj ručně.'; } }, '📋 Kopírovat titulek');
   const copyBtn = h('button', { onclick: async () => { msg.textContent = (await copyToClipboard(ta.value)) ? 'Text zkopírován.' : 'Kopírování se nepovedlo, označ text a zkopíruj ručně.'; } }, '📋 Kopírovat text');
   const mainBtn = h('button', { class: 'secondary', disabled: main.length ? undefined : 'disabled', onclick: (e) => run(e.currentTarget, main, 'fotek') }, '⬇ Stáhnout základní fotky (' + main.length + ')');
   const dmgBtn = h('button', { class: 'secondary', disabled: dmgs.length ? undefined : 'disabled', onclick: (e) => run(e.currentTarget, dmgs, 'fotek poškození') }, '⬇ Stáhnout fotky poškození (' + dmgs.length + ')');
   const sheet = openSheet([
     h('h2', null, 'Inzerát'),
-    h('div', { class: 'muted small' }, 'Text můžeš před kopírováním upravit.'),
-    ta, copyBtn, msg, mainBtn, dmgBtn,
+    h('div', { class: 'muted small' }, 'Titulek i text můžeš před kopírováním upravit.'),
+    h('div', { class: 'muted small' }, 'Titulek'), title, copyTitleBtn,
+    h('div', { class: 'muted small', style: 'margin-top:10px' }, 'Text'), ta, copyBtn, msg, mainBtn, dmgBtn,
     h('div', { class: 'actions' }, h('button', { class: 'ghost', onclick: () => sheet.close() }, 'Zavřít'))
   ], { sticky: true });
 }
