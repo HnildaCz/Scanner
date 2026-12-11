@@ -65,7 +65,7 @@ let paused = false;           // skener pozastaven (zpracování kódu)
 let lastCode = '', lastCodeAt = 0;
 let batch = null;             // režim bedýnky: { crate, count, stack }
 let pendingQty = 0;           // počet kusů předaný průvodci (režim bedýnky)
-let listMode = localStorage.getItem(LS_LISTMODE) === 'crates' ? 'crates' : 'items';
+let listMode = ['crates', 'listed'].includes(localStorage.getItem(LS_LISTMODE)) ? localStorage.getItem(LS_LISTMODE) : 'items';
 let filterTyp = localStorage.getItem(LS_FILTER) || '';
 let lastLoad = 0;
 const dmgThumbs = {};         // id fotky poškození -> dataURL (čerstvě pořízené)
@@ -1376,8 +1376,9 @@ function renderList() {
   const listEl = $('#list');
   if (!listEl) return;
   document.querySelectorAll('#list-seg button').forEach((b) => b.classList.toggle('on', b.dataset.lv === listMode));
-  $('#list-filters').hidden = listMode === 'crates';
+  $('#list-filters').hidden = listMode !== 'items';
   if (listMode === 'crates') { renderCrates(); return; }
+  if (listMode === 'listed') { renderListed(); return; }
   const sel = $('#filter-type');
   sel.replaceChildren(h('option', { value: '' }, 'Všechny typy'), ...S.types.map((t) => h('option', { value: t }, t)));
   // zvolený typ se pamatuje (i po zavření apky); dokud nejsou načtené typy, nic se nemaže
@@ -1523,6 +1524,33 @@ function crateContents() {
     if (un > 0) m[0].push({ it, n: un });
   });
   return m;
+}
+
+// Přehled → Vystavené: zboží vystavené k prodeji, seskupené podle místa; u každého kdo, kolik ks, od kdy a bedýnky
+function renderListed() {
+  const rows = S.listings.map((l) => ({ l, it: S.items.find((x) => x.ean === l.ean) })).filter((r) => r.it);
+  const places = {};
+  rows.forEach((r) => { (places[r.l.where] = places[r.l.where] || []).push(r); });
+  const names = Object.keys(places).sort((a, b) => a.localeCompare(b, 'cs'));
+  const total = rows.reduce((a, r) => a + r.l.qty, 0);
+  $('#totals').textContent = rows.length ? total + ' ks vystaveno · ' + rows.length + ' vystavení · ' + names.length + (names.length === 1 ? ' místo' : names.length < 5 ? ' místa' : ' míst') : 'Nic není vystaveno';
+  if (!rows.length) {
+    $('#list').replaceChildren(h('div', { class: 'empty' }, 'Zatím není nic vystaveno. Vystavení přidáš v detailu zboží (tlačítko 📣 Vystavit).'));
+    return;
+  }
+  const out = [];
+  names.forEach((n) => {
+    const g = places[n].sort((a, b) => String(b.l.date).localeCompare(String(a.l.date)) || a.it.typ.localeCompare(b.it.typ, 'cs'));
+    out.push(h('div', { class: 'group-h' }, h('span', null, n), h('span', null, g.reduce((a, r) => a + r.l.qty, 0) + ' ks')));
+    g.forEach(({ l, it }) => out.push(h('div', { class: 'item', onclick: () => openDetail(it.ean) },
+      thumbEl(it, 160),
+      h('div', { class: 'main' },
+        h('div', { class: 'name' }, it.typ + ' · ' + it.barva + ' · vel. ' + it.velikost),
+        h('div', { class: 'sub' }, 'Vystavil: ' + l.who + ' · od ' + czDate(l.date)),
+        h('div', { class: 'sub' }, 'Bedýnky: ' + (cratesText(it) || 'bez bedýnky'))),
+      h('div', { class: 'badge' }, l.qty))));
+  });
+  $('#list').replaceChildren(...out);
 }
 
 function renderCrates() {
