@@ -2031,7 +2031,7 @@ function adText(it) {
   lines.push('nabízím zboží: ' + typ.toLowerCase() + (it.barva ? ', barva ' + it.barva.toLowerCase() : '') + (it.velikost ? ', velikost ' + it.velikost : '') + (it.mat ? ', materiál ' + it.mat : '') + '. Fotografie zachycují skutečný stav zboží.');
   if ((it.dmg || []).length) lines.push('Na zboží jsou drobné vady, které jsou vidět na přiložených fotkách.');
   lines.push('');
-  lines.push('Zboží bylo delší dobu uskladněno, proto je nutné jej před prvním použitím vyprat.');
+  lines.push('Zboží bylo delší dobu uskladněno, proto je doporučeno jej před prvním použitím vyprat.');
   lines.push('');
   lines.push('V případě dotazů se neváhejte ozvat.');
   return lines.join('\n');
