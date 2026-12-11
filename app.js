@@ -1738,6 +1738,7 @@ function openDetail(ean, opts) {
       crateEditor(it, draw),
       h('div', { class: 'actions' },
         h('button', { class: 'secondary', onclick: () => drawEdit() }, 'Upravit zboží / fotku / poznámku'),
+        h('button', { class: 'secondary', onclick: () => openAd(it) }, '📣 Inzerát (text a fotky)'),
         h('button', { class: 'ghost', onclick: () => sheet.close() }, 'Zavřít'))
     ]);
   };
@@ -2012,6 +2013,92 @@ function boot() {
 /* ---------------- číselná pole s tlačítky − / + ---------------- */
 
 // Každé <input type=number> se po vložení do stránky obalí tlačítky − a +. Jde dál psát číslo ručně.
+/* ---------------- inzerát: text ke zkopírování + stažení fotek ---------------- */
+
+const slug = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
+
+// Text inzerátu: název (typ, barva, velikost), parametry a obecná část. Před kopírováním jde text v okně upravit.
+function adText(it) {
+  const typ = it.typ || 'Zboží';
+  const lines = [typ + (it.barva ? ' ' + it.barva : '') + (it.velikost ? ', vel. ' + it.velikost : ''), ''];
+  lines.push('Typ: ' + typ);
+  if (it.barva) lines.push('Barva: ' + it.barva);
+  if (it.velikost) lines.push('Velikost: ' + it.velikost);
+  if (it.mat) lines.push('Materiál: ' + it.mat);
+  lines.push('');
+  lines.push('Dobrý den,');
+  lines.push('');
+  lines.push('nabízím zboží: ' + typ.toLowerCase() + (it.barva ? ', barva ' + it.barva.toLowerCase() : '') + (it.velikost ? ', velikost ' + it.velikost : '') + (it.mat ? ', materiál ' + it.mat : '') + '. Fotografie zachycují skutečný stav zboží.');
+  if ((it.dmg || []).length) lines.push('Na zboží jsou drobné vady, které jsou vidět na přiložených fotkách.');
+  lines.push('');
+  lines.push('Zboží bylo delší dobu uskladněno, proto je nutné jej před prvním použitím vyprat.');
+  lines.push('');
+  lines.push('V případě dotazů se neváhejte ozvat.');
+  return lines.join('\n');
+}
+
+async function copyToClipboard(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* záloha níže */ }
+  const ta = h('textarea', { style: 'position:fixed;opacity:0;top:0' }, text);
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+// vrátí data URL fotky: čerstvě pořízená je v paměti, ostatní se stáhnou přes backend
+async function photoData(it, id, fresh) {
+  if (fresh && fresh.startsWith('data:')) return fresh;
+  const r = await api('getPhoto', { ean: it.ean, id });
+  return r.data;
+}
+
+async function downloadPhotos(it, list, setMsg) {
+  let n = 0;
+  for (const p of list) {
+    setMsg('Stahuji ' + (n + 1) + ' z ' + list.length + '…');
+    const data = await photoData(it, p.id, p.fresh);
+    const blob = await (await fetch(data)).blob();
+    const ext = blob.type === 'image/png' ? 'png' : (blob.type === 'image/webp' ? 'webp' : 'jpg');
+    const a = h('a', { href: URL.createObjectURL(blob), download: p.name + '.' + ext, style: 'display:none' });
+    document.body.append(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+    n++;
+    await new Promise((res) => setTimeout(res, 500));
+  }
+  return n;
+}
+
+function openAd(it) {
+  const base = slug([it.typ, it.barva, it.velikost].filter(Boolean).join(' ')) || 'zbozi';
+  const main = [];
+  [['foto', 'zepredu', thumbs[it.ean]], ['foto2', 'zezadu', thumbs2[it.ean]], ['foto3', 'vnitrek', thumbs3[it.ean]], ['foto4', 'material', thumbs4[it.ean]]]
+    .forEach(([k, nm, fresh]) => { if (it[k] || fresh) main.push({ id: it[k], name: base + '-' + nm, fresh }); });
+  const dmgs = (it.dmg || []).map((id, i) => ({ id, name: base + '-poskozeni-' + (i + 1), fresh: dmgThumbs[id] }));
+  const ta = h('textarea', { rows: '14', style: 'width:100%' }, adText(it));
+  const msg = h('div', { class: 'muted small', style: 'margin:6px 0;min-height:1.2em' });
+  let busy = false;
+  const run = async (btn, list, label) => {
+    if (busy) return;
+    busy = true; btn.disabled = true;
+    try { const n = await downloadPhotos(it, list, (t) => { msg.textContent = t; }); msg.textContent = 'Staženo ' + n + ' ' + label + ' (složka Stažené).'; }
+    catch (e) { msg.textContent = 'Stahování selhalo: ' + ((e && e.message) || 'chyba'); }
+    finally { busy = false; btn.disabled = false; }
+  };
+  const copyBtn = h('button', { onclick: async () => { msg.textContent = (await copyToClipboard(ta.value)) ? 'Text zkopírován.' : 'Kopírování se nepovedlo, označ text a zkopíruj ručně.'; } }, '📋 Kopírovat text');
+  const mainBtn = h('button', { class: 'secondary', disabled: main.length ? undefined : 'disabled', onclick: (e) => run(e.currentTarget, main, 'fotek') }, '⬇ Stáhnout základní fotky (' + main.length + ')');
+  const dmgBtn = h('button', { class: 'secondary', disabled: dmgs.length ? undefined : 'disabled', onclick: (e) => run(e.currentTarget, dmgs, 'fotek poškození') }, '⬇ Stáhnout fotky poškození (' + dmgs.length + ')');
+  const sheet = openSheet([
+    h('h2', null, 'Inzerát'),
+    h('div', { class: 'muted small' }, 'Text můžeš před kopírováním upravit.'),
+    ta, copyBtn, msg, mainBtn, dmgBtn,
+    h('div', { class: 'actions' }, h('button', { class: 'ghost', onclick: () => sheet.close() }, 'Zavřít'))
+  ], { sticky: true });
+}
+
 /* ---------------- materiál: rozbalovací seznam s možností přidat nový ---------------- */
 
 const NEW_MAT = '__new__';
